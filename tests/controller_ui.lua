@@ -44,6 +44,8 @@ local state = {
     Control = nil,
     EpochNow = 1785369600,
     InRaid = true,
+    Legacy = false,
+    LegacyAuthority = nil,
     Leader = "Roselea-Mankrik",
     Outgoing = {},
     Pending = {},
@@ -121,6 +123,14 @@ end
 
 function AngryEra:IsPlayerRaidLeader()
     return state.Role == "leader"
+end
+
+function AngryEra:IsLegacyRaidModeActive()
+    return state.Legacy
+end
+
+function AngryEra:GetProtocolDisplayAuthority()
+    return state.LegacyAuthority
 end
 
 function AngryEra:CanLocalPlayerPublish(action)
@@ -390,6 +400,21 @@ reclaim.func()
 assert(calls.Reclaim == 1, "Reclaim must route through ReclaimDelegatedRaidControl")
 assert(not state.Control)
 assert(MenuEntry(MainMenu(), "Raid Controller: Roselea (raid leader)"))
+
+state.Legacy = true
+state.LegacyAuthority = {
+    LegacyAuthority = true,
+    Sender = "Zessy-Mankrik",
+}
+menu = MainMenu()
+assert(MenuEntry(menu, "Legacy Page Publisher: Zessy"), "Legacy status should identify the current page publisher")
+assert(not MenuEntry(menu, "Request Raid Control"), "Legacy must suppress competing Raid Control requests")
+state.LegacyAuthority = nil
+assert(
+    MenuEntry(MainMenu(), "Legacy Assistant Control: waiting for a page publisher"),
+    "unbound Legacy status should explain that a publisher has not sent yet"
+)
+state.Legacy = false
 
 -- Capability discovery deadlines come from protocol epoch time, while
 -- C_Timer.After consumes a relative delay. A large difference between epoch

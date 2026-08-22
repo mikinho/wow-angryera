@@ -67,30 +67,34 @@ AngryAssign_Meta.EntityLocal[syncId] = {
 
 Permissions apply to publishing shared mutations, not to private library use.
 
-| Action | Raid leader | Raid assistant AND (guild officer OR directly allowlisted) | Other member |
-| --- | --- | --- | --- |
-| Display an assignment | Allowed | Denied | Denied |
-| Add or update shared content | Allowed | Allowed | Denied |
-| Rename shared content | Allowed | Allowed | Denied |
-| Reorder inside a synchronized root | Allowed | Allowed | Denied |
-| Publish or replace a hierarchy manifest | Allowed | Denied | Denied |
-| Delete shared content or move it out of scope | Allowed | Denied | Denied |
-| Issue tombstones or trigger shared cleanup | Allowed | Denied | Denied |
-| Organize, fork, delete, import, or export locally | Allowed | Allowed | Allowed |
+| Action | Canonical leader/controller | Qualified assistant in canonical mode | Raid assistant in Legacy | Other member |
+| --- | --- | --- | --- | --- |
+| Display or clear an assignment | Allowed | Denied | Allowed | Denied |
+| Propose an exact active-page edit | Not needed | Allowed | Allowed when not the current publisher | Denied |
+| Publish page name, variables, or contents | Allowed | Denied | Current or takeover publisher only | Denied |
+| Reorder inside a synchronized root | Allowed | Allowed | Denied | Denied |
+| Publish or replace a hierarchy manifest | Allowed | Denied | Denied | Denied |
+| Delete shared content or move it out of scope | Allowed | Denied | Denied | Denied |
+| Issue tombstones or trigger shared cleanup | Allowed | Denied | Denied | Denied |
+| Organize, fork, delete, import, or export locally | Allowed | Allowed | Allowed | Allowed |
 
 Additional rules:
 
 - A raid leader is trusted even when not a guild officer.
-- Only the current raid or party leader may select or clear the shared display.
-- Raid-assistant status alone never grants AngryEra write authority.
+- In canonical mode, only the current raid or party leader or manually granted
+  Raid Controller may select or clear the shared display.
+- In Legacy, current raid-assistant status grants page display and active-page
+  edit participation only. One exact rotating publisher serializes accepted
+  page updates. Parties remain leader-only.
 - A guild officer who is not a raid assistant has no shared write authority.
 - An explicit allowlist can grant a raid assistant non-destructive shared
   proposal authority. It never elevates a non-assistant.
 - `Allow All Assistants` may remain as an explicit override and defaults off.
-- `Allow All Assistants` never elevates a non-assistant and never bypasses
-  leader-only actions, including shared display selection.
+- `Allow All Assistants` never elevates a non-assistant and affects canonical
+  active-page proposals only. Legacy already authorizes every current raid
+  assistant for its narrower page-only actions.
 - Destructive shared actions remain raid-leader-only even when an assistant is
-  allowlisted.
+  allowlisted or Legacy is active.
 - Permission decisions are receiver-local. Rejected packets never mutate local
   data.
 - WoW's authenticated addon-message sender plus current group and guild state
@@ -99,13 +103,23 @@ Additional rules:
 - Authorization is checked when a message arrives and again immediately before
   an atomic manifest or delta commits.
 - The receiver trust mode is stored as `receiveMode`, one of `standard`
-  (leader plus qualified assistants), `leaderOnly`, or `ignoreShared`.
-  `Allow All Assistants` is a separate override.
+  (Automatic), `legacy`, `leaderOnly`, or `ignoreShared`. Automatic uses the
+  canonical leader/controller model while leader AngryEra is detected and
+  enters Legacy only after the bounded direct recovery sequence goes
+  unanswered. `leaderOnly` and `ignoreShared` never fall back.
+- `Allow All Assistants` is a separate canonical-proposal override. It does not
+  widen Legacy beyond page display and page updates.
 
-Assistants may add, edit, rename, and reorder only inside a leader-established
-synchronization scope. Moving an entity out of scope, moving it across scopes,
-deleting it, replacing the manifest, or issuing a tombstone is destructive and
-leader-only.
+Canonical qualified assistants may propose active-page changes and may add,
+edit, rename, and reorder only where the implemented leader-mediated protocol
+explicitly permits it. Every Legacy assistant may edit the exact active page,
+but only the exact current or takeover publisher broadcasts its name,
+variables, and contents; another assistant proposes its edit to that publisher.
+Legacy never grants hierarchy, scope, manifest, deletion, tombstone, cleanup,
+marker, delegated-control, or protected Blizzard operation authority. Legacy
+rank alone adds no manual layout permission; the existing qualified-assistant
+policy still applies independently, and automatic layout application is
+suppressed for a Legacy assistant publisher.
 
 Everyone may change private organization. A member without publishing rights
 cannot mutate authoritative fields of a managed remote entity in place; the UI
@@ -223,15 +237,15 @@ declare or imply their exact decompressed length before decoding. Receivers
 reject an oversized length before calling the decompressor, then verify that
 the decoded length exactly matches it.
 
-The empty `VERSION_QUERY` and `DISPLAY_REQUEST` authority-bootstrap controls
-instead use zlib-wrapped DEFLATE with the same bounded decoder as compact page
-traffic. Their dedicated limits are 254 encoded bytes, 254 compressed bytes,
-and 1 KiB serialized, so a valid control always fits one physical AceComm frame
-even if AceComm must escape its first byte. On the generic prefix, receivers
-first try the Huffman codec for migration compatibility and only try the zlib
-codec for packets within the control bound. A zlib envelope is accepted there
-only when its validated type is `VERSION_QUERY` or `DISPLAY_REQUEST`. Raw
-DEFLATE remains invalid.
+The empty `VERSION_QUERY`, `DISPLAY_REQUEST`, and `LEGACY_DISPLAY_REQUEST`
+authority-bootstrap controls instead use zlib-wrapped DEFLATE with the same
+bounded decoder as compact page traffic. Their dedicated limits are 254 encoded
+bytes, 254 compressed bytes, and 1 KiB serialized, so a valid control always
+fits one physical AceComm frame even if AceComm must escape its first byte. On
+the generic prefix, receivers first try the Huffman codec for migration
+compatibility and only try the zlib codec for packets within the control bound.
+A zlib envelope is accepted there only when its validated type is one of those
+three empty controls. Raw DEFLATE remains invalid.
 
 This dual decoder accepts Huffman controls emitted by earlier protocol-3
 development builds. Compatibility is intentionally one-way: those earlier
@@ -275,6 +289,7 @@ its current code. The capability map may grow to include:
 {
     activePage = 1,
     activePageChanges = 1,
+    legacyAuthority = 1,
     hierarchyManifest = 1,
     hierarchyDelta = 1,
     variableInheritance = 1,
@@ -287,6 +302,9 @@ Capabilities are compatibility claims only. They never grant permission.
 `VERSION` carries the full capability map. Compact `DISPLAY` also carries the
 leader's `activePageChanges` claim, allowing an accepted display to establish
 that session's active-page edit support even before a separate discovery reply.
+A Legacy takeover marks compact `DISPLAY` explicitly, so permission to receive
+ordinary canonical displays cannot be confused with permission to rotate an
+assistant publisher.
 
 Automatic group discovery is leader-driven. At startup and whenever leadership
 rotates, only the current leader broadcasts `VERSION_QUERY`; each other client
@@ -297,11 +315,33 @@ run by a raid assistant. A promoted leader starts a fresh protocol session for
 its leadership tenure. Demotion retires queued leader publication, and followers
 discard leader-bound correlations before binding traffic from the new tenure.
 
+Automatic Legacy detection reuses the follower's existing direct
+`DISPLAY_REQUEST` recovery watchdog. An unanswered request retries after the
+bounded 3-, 5-, and 13-second delays; if the leader still has not returned a
+validated response at the final boundary, roughly 21 seconds after the initial
+request, that receiver records the current leader tenure as unavailable and
+enables page-only Legacy authorization. It then broadcasts one
+`LEGACY_DISPLAY_REQUEST` to the current group. Entering forced Legacy on a late
+join or reload sends the same one-shot request. Only the exact currently bound
+Legacy publisher may answer, by whispering `DISPLAY` first and its matching
+`PAGE_UPSERT` when the page is needed. This is negative detection, so
+"unavailable" may mean missing, disabled, incompatible, offline, or still
+loading rather than proving that the addon is not installed. Any subsequently
+accepted, validated protocol traffic from the actual leader clears the fallback and
+returns Automatic to canonical control immediately. A group or leader boundary
+returns detection to unknown.
+
+The fallback adds no `OnUpdate` work, roster polling, periodic version query,
+or growing discovery collection. It uses the existing finite watchdog plus one
+fixed leader-status record. The decision is receiver-local; a client that has
+not completed its own fallback window may reject an assistant display that
+another receiver already accepts.
+
 The initial message families are:
 
 - discovery: `VERSION_QUERY`, `VERSION`;
-- active display: `DISPLAY_REQUEST`, `DISPLAY`, `PAGE_REQUEST`,
-  `PAGE_UPSERT`;
+- active display: `DISPLAY_REQUEST`, `LEGACY_DISPLAY_REQUEST`, `DISPLAY`,
+  `PAGE_REQUEST`, `PAGE_UPSERT`;
 - scope discovery: `SCOPE_ANNOUNCE`, `MANIFEST_REQUEST`;
 - manifest transfer: `MANIFEST_BEGIN`, `MANIFEST_CHUNK`, `MANIFEST_END`,
   `MANIFEST_NACK`, `MANIFEST_APPLIED`;
@@ -319,15 +359,33 @@ protocol-1 fallback. All four receive prefixes are registered immediately after
 the protocol session starts so a freshly loaded client has no delayed receive
 window.
 
-The current leader is the canonical authority. For the implemented active-page
-edit path, a qualified assistant may whisper `CHANGE_PROPOSE` only for the
-exact actively displayed page. The proposal binds `SyncId`, numeric
+While Automatic detects the leader's AngryEra, the current leader or manually
+granted Raid Controller is the canonical authority. For the implemented
+active-page edit path, a qualified assistant may whisper `CHANGE_PROPOSE` only
+for the exact actively displayed page. The proposal binds `SyncId`, numeric
 `BaseRevision`, `BaseRevisionId`, and `BaseContextRevisionId`, and carries the
-complete desired page name, variables, and contents. The leader serializes
-proposals, rechecks authorization and the exact base, assigns the next
-canonical page revision, broadcasts `PAGE_UPSERT`, and whispers
-`CHANGE_RESULT`. Only the leader publishes that canonical page commit; an
-assistant never broadcasts its draft as `PAGE_UPSERT`.
+complete desired page name, variables, and contents. The canonical authority
+serializes proposals, rechecks authorization and the exact base, assigns the
+next canonical page revision, broadcasts `PAGE_UPSERT`, and whispers
+`CHANGE_RESULT`.
+
+Legacy is a separate page-only authority regime. A current raid assistant may
+broadcast `DISPLAY` and its matching `PAGE_UPSERT` as a takeover; it does not
+gain any hierarchy or destructive message family. An accepted Legacy
+`DISPLAY` rotates the current page publisher to that sender's exact player,
+installation, and session. A later accepted `DISPLAY` may rotate to another
+assistant. At any instant only that bound publisher supplies the active page;
+an edit from another assistant uses the existing exact-page `CHANGE_PROPOSE`
+and `CHANGE_RESULT` path through that publisher. Delayed display or page
+traffic from the displaced binding cannot roll the selection back. Page
+revision validation, exact tuple matching, replay guards, and bounded transfer
+behavior continue to apply across each rotation.
+
+Legacy Assistant Control is a receiver authorization feature, not a new
+positional wire fallback. Older protocol-3 releases retain canonical
+leader-only authorization and reject assistant `DISPLAY`/`PAGE_UPSERT`
+messages, so every client that must receive Legacy pages must run a release
+that implements this mode.
 
 `DELTA` remains the future selected-category hierarchy path. Publishing a
 managed scope or changing raid leadership creates a new `AuthorityEpoch`.
@@ -390,16 +448,18 @@ but include character names and message, page, and revision identifiers.
 Receivers defer recovery only when `PageFollows` promises that a proactive page
 is already in flight. After a 30-second fallback window, a still-missing
 selection first requests only the exact tuple when its authenticated publisher
-is still the current online leader. A cache miss without that promise requests
-the exact tuple immediately and installs a five-second single-client watchdog,
-which covers newly joined, reloaded, or previously out-of-date clients while
-keeping cached page changes control-only. That watchdog treats the queued exact
-request as its first attempt, so its next action requests current display state
-instead of replaying a consumed correlation. Otherwise, and on further bounded
-attempts, recovery requests the current leader's display. This covers packet
-loss and a leadership change without asking a demoted publisher for more data
-or creating an immediate raid-wide request burst. Display and page-request
-correlations are retained long enough for throttled multipart responses.
+is still the current authorized page publisher. A cache miss without that
+promise requests the exact tuple immediately and installs a five-second
+single-client watchdog, which covers newly joined, reloaded, or previously
+out-of-date clients while keeping cached page changes control-only. That
+watchdog treats the queued exact request as its first attempt, so its next
+action requests current display state instead of replaying a consumed
+correlation. Otherwise, and on further bounded attempts, canonical recovery
+requests the leader/controller display while Legacy recovery targets the
+current rotating publisher. This covers packet loss and an authority change
+without asking a demoted or displaced publisher for more data or creating an
+immediate raid-wide request burst. Display and page-request correlations are
+retained long enough for throttled multipart responses.
 The correlated one-client response to `DISPLAY_REQUEST` also uses the shorter
 watchdog; only an uncorrelated page promised to the whole group uses the longer
 raid-safe grace period.
@@ -429,16 +489,31 @@ path. The displaced revision is retained in history and receiver-local fields
 are preserved. Uncorrelated rollback, a reply from the wrong session, and
 ordinary stale traffic remain rejected.
 
-`DISPLAY` sequence numbers decide the winner within one leader session. The
-receiver also requires each accepted display timestamp from that authenticated
-player to be newer than the last accepted timestamp, so a delayed packet from a
-previously unseen older session cannot rotate over the active session. Display
-timestamps are compared only within one player identity; current-leader
-authorization remains decisive across a leadership handoff. Implausibly old or
-future display timestamps are rejected without advancing the watermark. The
-receiver retains only the newest pending selection and completes it only from
-an exact matching page tuple, so an older delayed page transfer cannot
-reactivate an older display after a rapid page change.
+Legacy publisher authority is also session-bound, but it is intentionally
+rotatable. Receivers compare candidate displays lexicographically by
+`(SentAt, normalized sender, installation ID, session ID, sequence)` and accept
+only a value greater than the current Legacy order. The winner retires the
+previous binding and binds its exact sender installation/session. This permits
+A-to-B-to-A rotation when A later sends a higher-order display while making
+simultaneous takeovers deterministic. The first exact matching active-page
+payload receives a one-time authority bootstrap; subsequent page traffic must
+come from the bound publisher under ordinary revision rules. The receiver
+retains only fixed current and retired-order state needed to reject displaced
+traffic. Returning to canonical mode clears Legacy publication eligibility and
+recovers the actual leader or delegated controller through the existing
+correlation path.
+
+`DISPLAY` sequence numbers decide the winner within one publisher session. The
+global Legacy tuple above decides across publishers and sessions; the sender,
+installation, session, and sequence fields provide deterministic tie-breakers
+when two candidates share a timestamp. Display timestamps are compared only
+where the current authority regime defines them; canonical leader authorization
+remains decisive across a leadership handoff, and an accepted Legacy rotation
+makes the displaced binding ineligible.
+Implausibly old or future display timestamps are rejected without advancing
+the watermark. The receiver retains only the newest pending selection and
+completes it only from an exact matching page tuple, so an older delayed page
+transfer cannot reactivate an older display after a rapid page change.
 
 ## Entity revisions
 

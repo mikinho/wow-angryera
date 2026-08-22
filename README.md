@@ -10,13 +10,14 @@ Supported game clients:
 > [!IMPORTANT]
 > **BREAKING CHANGE FROM PRE-v3.1:** Protocol 3 releases cannot share assignments or displayed pages with older AngryEra or AngryAssignments versions. AngryEra v3.2.2 features—including priority assignments, group layouts, variable families, imported raid-role variables, automatic raid-tank and raid-assistant assignments, and the Key=Value `$true`/`$false` boolean literals—require v3.2.2 or newer on every client that must interpret them. Pages using only features common to v3.1 remain compatible with v3.1.x clients. Existing local pages and settings are migrated automatically for the v3.1 data model, but Key=Value automation flags are not rewritten: replace legacy `=true` and `=false` flag values with `=$true` and `=$false`, respectively. Downgrading across the v3.1 data migration requires restoring a SavedVariables backup.
 
-Before upgrading, export important categories as **Encoded AA** or copy your AngryEra SavedVariables file. For a production raid that uses any v3.2 feature, update every participating client to AngryEra v3.2.2 or newer. Delegated Raid Control requires v3.3.0 or newer: a known participating AngryEra client that accepts shared changes but lacks delegated-control support blocks a grant rather than allowing two clients to act as authority.
+Before upgrading, export important categories as **Encoded AA** or copy your AngryEra SavedVariables file. For a production raid that uses any v3.2 feature, update every participating client to AngryEra v3.2.2 or newer. Delegated Raid Control requires v3.3.0 or newer: a known participating AngryEra client that accepts shared changes but lacks delegated-control support blocks a grant rather than allowing two clients to act as authority. Legacy Assistant Control requires this release on every client that must receive an assistant's page; older protocol-3 clients keep their stricter leader-only display rules and will reject that publication.
 
 ## What is new
 
 - **Fast, ordered shared displays:** page changes arrive quickly, rapid navigation publishes the final selection, and older delayed changes cannot replace the newest page.
 - **Automatic recovery:** late joiners and reloaded followers retrieve the current Raid Controller's page, while leadership and controller-session changes safely re-establish one authority.
 - **Delegated Raid Control:** each raid can manually grant one qualified assistant complete AngryEra control, using that controller's own library and page order while the Blizzard leader keeps protected leader-only duties.
+- **Automatic legacy fallback:** if the Blizzard raid leader's AngryEra does not answer the bounded recovery sequence, any current raid assistant can send and edit assignment pages until a leader client is detected.
 - **Safer shared editing:** the current AngryEra authority commits shared changes. Other qualified raid assistants can submit edits to the exact active page without directly overwriting it.
 - **Inherited variables:** variables flow through nested categories to their pages, with the closest category or page value winning.
 - **Composable variable families:** combine numbered class, role, or assignment lists into reusable outputs such as `HEALER1...N` and `MELEE1...N`.
@@ -57,11 +58,21 @@ When the current AngryEra authority displays an assignment, it appears automatic
 5. Use **Menu > Clear Page** or `/ae clear` to clear the shared display.
 6. In a raid, review qualified-assistant Raid Control requests from **Menu** and choose **Grant Control** or **Decline**. Use **Reclaim Raid Control** when leadership should return to your AngryEra client.
 
-The party leader controls party sharing. In a raid, the Blizzard leader controls AngryEra until explicitly granting one Raid Controller; the leader remains able to reclaim it.
+The party leader controls party sharing. In a raid, **Automatic** uses the Blizzard leader until explicitly granting one Raid Controller. If the leader's AngryEra is not detected after the bounded recovery window, Automatic temporarily uses Legacy Assistant Control instead.
 
 ### For raid assistants
 
-Raid assistants can output assignments to chat and submit a Raid Control request. The Blizzard leader's local permission policy determines whether that request qualifies for a grant. Qualified assistants can also edit the exact active shared page when the current AngryEra authority's permission settings accept them and manually apply a validated raid layout. Raid assist alone does not enable those editing or layout actions, and it does not guarantee that Raid Control can be granted. See [Shared pages and permissions](#shared-pages-and-permissions).
+Raid assistants can output assignments to chat and submit a Raid Control request. The Blizzard leader's local permission policy determines whether that request qualifies for a grant. While Automatic has a leader or Raid Controller, qualified assistants can edit the exact active shared page when that authority's permission settings accept them and can manually apply a validated raid layout. When Automatic enters Legacy because no leader AngryEra was detected, any current raid assistant can instead send, clear, navigate, and edit the exact active assignment page. Legacy rank alone does not grant layout, marker, hierarchy, deletion, delegated-control, or protected Blizzard-operation authority; the existing qualified-assistant policy still controls manual layout use. See [Shared pages and permissions](#shared-pages-and-permissions).
+
+### Legacy Assistant Control
+
+**Automatic (Recommended)** starts with the strict leader/Raid Controller model. Followers reuse the existing direct current-display recovery requests to detect the leader; they do not poll the roster or run a background version-query loop. If the leader has not answered the bounded retry schedule after about 21 seconds, that receiver enables Legacy Assistant Control for the current leader tenure and sends one current-group legacy display request. A late join or reload while Legacy is already active uses the same one-shot request. Only the exact current Legacy publisher may whisper its display and matching page in reply. Any accepted, validated protocol traffic from the actual leader ends the fallback immediately.
+
+Choose **Any Raid Assistant (Legacy)** under **Shared Page Control** to enable the same page-only behavior immediately, even when the leader has AngryEra. **Leader / Raid Controller Only** never falls back, and **Ignore Shared Changes** continues to reject shared state.
+
+Legacy is deliberately narrow. A raid assistant may use `Send`, `Clear`, `Previous`, `Next`, and `First` and may edit the exact active page's name, variables, or contents. Sending a page rotates that assistant into the publisher role; an edit from another assistant is routed to the exact current publisher for serialization. It does not authorize category or hierarchy publication, shared deletion or cleanup, Raid Control grants, automatic markers, or `$TANKS`/`$ASSISTS` operations. Legacy rank alone adds no manual layout permission—the existing qualified-assistant policy still applies—and automatic layout application stays off for a Legacy assistant publisher. Parties remain leader-only.
+
+Legacy uses one rotating page publisher rather than treating every assistant stream as simultaneously canonical. Each accepted display binds that assistant's exact installation/session as the current publisher; a later accepted display from another assistant rotates the binding. Concurrent displays have one deterministic order based on timestamp, normalized sender, installation, session, and sequence, so delayed traffic from the displaced publisher cannot roll the active page back. A previous publisher may take over again with a newer display. This ordering is receiver-safe, but the no-leader decision is necessarily local: a client that has not completed its own fallback window may reject an early assistant publication. Use the same current AngryEra release on every receiver and send the page again after the group has settled if necessary.
 
 ### Delegating a Raid Controller
 
@@ -88,7 +99,7 @@ AngryEra shares the active assignment page and the category-variable context nee
 
 Your local pages, categories, placement, imports, exports, and private organization remain yours. To give someone a complete page or category for their own library, use **Export > Encoded AA** and have them import it.
 
-If a displayed page is new to your installation, it appears unfiled. You may organize or delete that received page locally; later shared revisions preserve your local placement. If the current Raid Controller displays a page you deleted, AngryEra can receive it again.
+If a displayed page is new to your installation, it appears unfiled. You may organize or delete that received page locally; later shared revisions preserve your local placement. If the current page publisher displays a page you deleted, AngryEra can receive it again.
 
 To keep a received page during cleanup, right-click it and choose **Pin**. You can also pin a category, which protects received pages anywhere in that category's subtree. Pinning is local to your installation and does not change shared data; right-click the item again and choose **Unpin** to remove that protection.
 
@@ -96,21 +107,23 @@ On the first upgrade to v3.2, AngryEra automatically pins your topmost locally o
 
 Every pinned item carries a gold favorite-star icon. At each level of the tree, pinned categories appear first, followed by pinned pages, then a divider and the remaining unpinned items in their existing manual order. Nested pages remain inside their categories. The gray `‡` suffix means that an item has variables or metadata; it is not the pin indicator. Pin or unpin an item before dragging it across these fixed sections; dropping into a category remains available. Pin sorting changes only the library view—Previous, Next, and First continue to follow the saved manual page order.
 
-Shared page changes are fast and ordered. If the current Raid Controller rapidly presses Previous and Next, followers move to the final selection instead of replaying obsolete intermediate pages.
+Shared page changes are fast and ordered. If the current Raid Controller rapidly presses Previous and Next, followers move to the final selection instead of replaying obsolete intermediate pages. In Legacy, each accepted display rotates the current page publisher to that assistant's exact session, and delayed traffic from the displaced publisher cannot replace the winner.
 
 ### Who may change a shared page
 
-The Blizzard leader owns the decision to grant or reclaim Raid Control. The leader is AngryEra's canonical publisher when no controller is delegated; while a grant is active, that one controller is the canonical publisher. Any other raid assistant may submit a non-destructive edit only to the exact page currently displayed. Under the default policy, that assistant must also be one of the following:
+While Automatic detects the Blizzard leader's AngryEra, the leader is the canonical publisher when no controller is delegated; while a grant is active, that one controller is the canonical publisher. Any other raid assistant may submit a non-destructive edit only to the exact page currently displayed. In this canonical mode, that assistant must also be one of the following:
 
 - a guild officer or higher in the current authority's guild;
 - listed in the current authority's **Trusted Assistants** setting; or
 - covered by the current authority's **Allow All Raid Assistants** option.
 
-Officer status without raid assist is not enough. Raid assist alone is not enough by default, and a name in **Trusted Assistants** still needs raid assist.
+Officer status without raid assist is not enough. While a leader or Raid Controller is active, raid assist alone is not enough, and a name in **Trusted Assistants** still needs raid assist.
 
 The current Raid Controller processes simultaneous edits in order and shares each accepted result. If the active page or authority changes, or another edit wins, AngryEra keeps the assistant's text visible as a recoverable draft instead of silently discarding it.
 
-Ordinary assistant edits are limited to the active page's name, variables, and contents. They do not grant permission to select or clear the display, edit categories or background received pages, reorder shared data, or perform shared deletions. A manually granted Raid Controller is the explicit exception and has full AngryEra control for that raid. Party sharing remains leader-only because parties do not have a raid-assistant role.
+In canonical mode, ordinary assistant proposals are limited to the active page's name, variables, and contents. They do not grant permission to select or clear the display, edit categories or background received pages, reorder shared data, or perform shared deletions. A manually granted Raid Controller has full AngryEra control for that raid.
+
+In Legacy, every current raid assistant may select or clear the display and edit the exact active page's name, variables, and contents. Each accepted display rotates the current page publisher to that assistant's exact session; the next assistant can take over with a later accepted display without making every assistant stream authoritative at once. An edit from a different assistant is proposed to that exact publisher, which orders and republishes accepted changes. Category/hierarchy publication, shared deletions, automatic markers, delegated-control operations, and protected Blizzard actions remain outside Legacy. Legacy rank alone adds no manual layout permission; the existing qualified-assistant policy still applies, and automatic layout application stays off for a Legacy assistant publisher. Party sharing remains leader-only because parties do not have a raid-assistant role.
 
 `$TANKS` and `$ASSISTS` are privileged metadata because they can change Blizzard raid roles and raid authority. An ordinary qualified-assistant proposal cannot change either effective value, including through an ordinary variable referenced by one of them. A granted controller may define the canonical values, but only the actual Blizzard leader's client executes the protected game changes.
 
@@ -118,13 +131,14 @@ Ordinary assistant edits are limited to the active page's name, variables, and c
 
 Open `/ae` and find **Permissions**:
 
-- **Leader + Qualified Assistants** is the default. It accepts the leader plus assistants who meet the rules above.
-- **Leader Only** rejects ordinary assistant edits. The current Raid Controller still controls the shared page normally.
+- **Automatic (Recommended)** uses the leader or manually granted Raid Controller while that leader's AngryEra is detected. After about 21 seconds of unanswered direct display-recovery requests, it temporarily enables Legacy for the current raid-leader tenure.
+- **Any Raid Assistant (Legacy)** enables page-only Send and edit authority for every current raid assistant immediately.
+- **Leader / Raid Controller Only** rejects ordinary assistant edits and never falls back to Legacy. The current Raid Controller still controls the shared page normally.
 - **Ignore Shared Changes** keeps this installation private and ignores group-shared page changes and displays.
-- **Allow All Raid Assistants** trusts every raid assistant for non-destructive active-page edits. It is off by default and should be used carefully when assist is handed out broadly.
-- **Trusted Assistants** accepts `Name-Realm` entries separated by spaces or commas. Prefer full names when players may be from different realms.
+- **Allow All Raid Assistants** trusts every raid assistant for non-destructive active-page proposals while Automatic is using a leader or Raid Controller. Legacy already accepts every raid assistant for page-only publication.
+- **Trusted Assistants** accepts `Name-Realm` entries separated by spaces or commas for canonical active-page proposals. Prefer full names when players may be from different realms. Legacy does not use this list.
 
-These settings alone never let an assistant select or clear the shared display. Raid Control is a separate, explicit, per-raid grant from the Blizzard leader; **Ignore Shared Changes** remains incompatible with serving as controller. AngryEra rejects that mode while you are the active controller. If the actual leader selects it during a grant, the grant is revoked so the raid cannot retain an authority that its leader refuses to follow.
+Raid Control remains a separate, explicit, per-raid grant from the Blizzard leader and cannot coexist with Legacy. **Ignore Shared Changes** also remains incompatible with serving as controller. AngryEra rejects either conflicting mode while you are the active controller; if the actual leader selects either one, AngryEra revokes the grant first so the raid cannot retain competing authority.
 
 ## Editor guide
 
@@ -151,12 +165,12 @@ Right-click a page or category to rename it, delete it, edit variables, export i
 
 | Control | What it does |
 | --- | --- |
-| **Save** | Saves the editor draft. Local pages save locally; on the active shared page, the current Raid Controller commits the change and another qualified assistant submits it to that controller. |
+| **Save** | Saves the editor draft. Local pages save locally; in canonical mode the current Raid Controller commits the shared change and another qualified assistant submits it as a proposal. In Legacy, the exact current publisher commits the active-page change and another raid assistant submits it to that publisher. |
 | **Revert** | Discards the visible draft and reloads the current stored page. |
 | **Restore** | Opens up to ten prior content versions. Selecting one loads only its contents as an unsaved draft; click **Save** to keep it. |
 | **Output** | Sends the page selected in the editor to group chat without changing the shared display. |
 | **Highlight** | Inserts class-color codes around recognized raid and guild names and saves the updated page immediately. |
-| **Send** | Displays the page selected in the editor. While grouped, only the current Raid Controller can use it. |
+| **Send** | Displays the page selected in the editor. The current Raid Controller uses it in canonical mode; any raid assistant may use it while Legacy is active. |
 
 If another update arrives while you are editing, AngryEra warns you and leaves your draft visible. Click **Revert** to load the received version, or keep working and **Save** again.
 
@@ -164,8 +178,9 @@ If another update arrives while you are editing, AngryEra warns you and leaves y
 
 - Your locally owned pages remain editable while solo or grouped.
 - The current Raid Controller can edit and republish shared pages.
-- An ordinary assistant can edit only the exact active shared page and only when the controller's permission policy accepts that assistant.
-- Received background pages and received categories remain read-only.
+- In canonical mode, an ordinary assistant can edit only the exact active shared page and only when the controller's permission policy accepts that assistant.
+- In Legacy, any current raid assistant can edit the exact active page and can rotate the shared display to a page from their own library. The exact current publisher serializes edits from other assistants.
+- Received categories remain read-only. A received page is editable only when the current mode grants direct page publication and its exact authoritative context is still available.
 - Private category placement and organization remain local.
 
 ## Page navigation and chat output
@@ -184,7 +199,7 @@ Keybindings under **Angry Era**:
 
 Previous, Next, and First Page start from the actively displayed page and stay within its category. **First Page** jumps to the first page in that category; pressing it again returns to the page it left or to the normal next page staged by `$AUTOADVANCEFIRST`, when available.
 
-While grouped, only the current Raid Controller's navigation changes the shared display. Rapid navigation is coalesced so the group settles on that controller's latest choice.
+In canonical mode, only the current Raid Controller's navigation changes the shared display. In Legacy, any raid assistant may navigate; each accepted selection rotates the current page publisher to that assistant. Rapid navigation by one publisher is coalesced so the group settles on that publisher's latest choice.
 
 The output source depends on how you invoke it:
 
@@ -581,7 +596,7 @@ Edit it from the page's or the category's right-click menu → **Edit Group Layo
 
 Escape and the close button dismiss only the Group Layout editor, leaving the main AngryEra window open. If its layout or inheritance choice has unsaved changes, AngryEra asks before discarding them; canceling keeps the draft intact. As in Edit Variables, the primary button reads **Close** for a clean draft, changes to **Save** after any layout edit, and returns to **Close** without closing the window after a successful save.
 
-The Variables column shows the unused effective string variables inherited by the page or category being edited. For an actively displayed received page, AngryEra uses the current Raid Controller's authoritative shared inheritance context rather than that page's placement in your local tree. Dragging one into a subgroup stores its exact token, such as `{{MT}}`, rather than the player name it currently resolves to, so the layout stays dynamic when that variable changes. Once a token is used, it disappears from the column; other variables that currently resolve to the same assigned player disappear too. Moving the slot keeps those entries unavailable, while removing it makes eligible variables available again. Manually typed and text-mode layouts are validated against the same no-duplicate rule when saved. Numeric variables are not offered as whole-slot entries, but remain available inside expressions you type manually, such as `*MAGE x{{Count}}`.
+The Variables column shows the unused effective string variables inherited by the page or category being edited. For an actively displayed received page, AngryEra uses the current page publisher's authoritative shared inheritance context rather than that page's placement in your local tree. Dragging one into a subgroup stores its exact token, such as `{{MT}}`, rather than the player name it currently resolves to, so the layout stays dynamic when that variable changes. Once a token is used, it disappears from the column; other variables that currently resolve to the same assigned player disappear too. Moving the slot keeps those entries unavailable, while removing it makes eligible variables available again. Manually typed and text-mode layouts are validated against the same no-duplicate rule when saved. Numeric variables are not offered as whole-slot entries, but remain available inside expressions you type manually, such as `*MAGE x{{Count}}`.
 
 Drag an unrostered name into a box to place it, drag between boxes to move or swap a slot, and drag onto another member to insert ahead of them — or to swap, if the destination subgroup is already full. Drag a member back onto the Unrostered list, drop them outside the window, or right-click them to take them out; releasing on empty space inside the window cancels instead, so a misaimed drag never quietly removes anyone.
 
@@ -742,8 +757,8 @@ Adding `Group` to **Highlight** emphasizes your current group token, such as `G2
 | `/ae window` | Toggle the editor window. |
 | `/ae toggle` | Toggle the assignment display. |
 | `/ae lock` | Show or hide the display mover. |
-| `/ae send <exact page name>` | Display a page by its exact name when you are the current Raid Controller. |
-| `/ae clear` | Clear the shared display when you are the current Raid Controller. |
+| `/ae send <exact page name>` | Display a page by its exact name as the current Raid Controller, or as any raid assistant while Legacy is active. |
+| `/ae clear` | Clear the shared display as the current Raid Controller, or as any raid assistant while Legacy is active. |
 | `/ae first` | Toggle to or from the first page in the active category. |
 | `/ae output` | Output the actively displayed page to group chat. |
 | `/ae applylayout` | Apply the exact displayed page's validated group layout. In combat, queue it until combat ends and cancel it if that page, revision, or inherited context changes. |
@@ -763,9 +778,9 @@ Debug is off by default and resets to off after a UI reload. It never prints pag
 
 ### A raider does not receive the displayed page
 
-1. Confirm every client is running protocol 3 (AngryEra v3.1 or newer). If the page uses any v3.2 feature, confirm every client that must interpret it is running AngryEra v3.2.2 or newer. Delegated raids should use v3.3.0 or newer throughout.
-2. Run `/ae control` and confirm the sender is the reported Raid Controller.
-3. On the affected client, confirm **Receive Shared Page Changes** is not set to **Ignore Shared Changes**.
+1. Confirm every client is running protocol 3 (AngryEra v3.1 or newer). If the page uses any v3.2 feature, confirm every client that must interpret it is running AngryEra v3.2.2 or newer. Delegated raids should use v3.3.0 or newer throughout. Legacy raids require this release on every receiver; older protocol-3 clients reject assistant displays.
+2. Run `/ae control` and confirm the sender is the reported Raid Controller, or confirm that Legacy is active and the sender currently has raid assist.
+3. On the affected client, confirm **Shared Page Control** is not set to **Ignore Shared Changes** or the strict **Leader / Raid Controller Only** mode when an assistant is publishing.
 4. Have the leader or a raid assistant run `/ae version` in the group.
 5. Reload the affected client. It should request the active page automatically.
 6. If needed, enable `/ae debug on`, reproduce one page change, then disable it with `/ae debug off`.
@@ -773,7 +788,7 @@ Debug is off by default and resets to off after a UI reload. It never prints pag
 ### Raid Control cannot be granted or unexpectedly resets
 
 - The requester must currently have raid assistant and qualify through guild officer rank, **Trusted Assistants**, or **Allow All Raid Assistants**.
-- Confirm the requester is not using **Ignore Shared Changes**.
+- Confirm the requester is not using **Ignore Shared Changes** or forced **Any Raid Assistant (Legacy)** control.
 - Have every participating AngryEra user who accepts shared changes update to v3.3.0 or newer. A known participating client without delegated-control support blocks the grant rather than accepting a split authority; clients intentionally using **Ignore Shared Changes** do not participate in this check.
 - If the controller is temporarily offline, shared changes pause instead of silently returning to the raid leader. Wait for the controller to reconnect, or have the actual leader explicitly reclaim control.
 - A leader change, relevant AngryEra session/reload change, leaving the raid or joining a different group, or loss of the controller's assistant rank ends the grant. Run `/ae control request` and have the current leader grant it again.
@@ -781,13 +796,13 @@ Debug is off by default and resets to off after a UI reload. It never prints pag
 
 ### An assistant's edit is rejected
 
-Confirm that the player:
+In Automatic canonical mode, confirm that the player:
 
 - currently has raid assist;
 - is a guild officer or higher, is listed in the current Raid Controller's **Trusted Assistants**, or is covered by that authority's **Allow All Raid Assistants**; and
 - is editing the exact active shared page.
 
-Also confirm the current Raid Controller is using **Leader + Qualified Assistants**, not **Leader Only**.
+Also confirm **Shared Page Control** is using **Automatic (Recommended)** rather than **Leader / Raid Controller Only**. In Legacy, current raid-assistant rank is sufficient for page Send/edit authority, but not for the protected operations listed above.
 
 ### A variable family is empty or rejected
 

@@ -36,6 +36,7 @@ local configSchema = {
         Type = "enum",
         Values = {
             standard = true,
+            legacy = true,
             leaderOnly = true,
             ignoreShared = true,
         },

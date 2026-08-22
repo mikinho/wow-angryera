@@ -947,7 +947,9 @@ end
 local function AngryEra_ClearPage(widget, event, value)
     local cleared, clearError = AngryEra:ClearSharedDisplay()
     if not cleared and clearError == "not-angryera-authority" then
-        AngryEra:Print("Only the current Raid Controller can clear the shared page.")
+        AngryEra:Print(
+            "Only the current Raid Controller, or a raid assistant while Legacy is active, can clear the shared page."
+        )
     end
 end
 -- Expose for init.lua options table
@@ -4090,6 +4092,8 @@ function controllerUi:MenuEntries()
     local leader = self:RaidLeader()
     local entries = {}
     local status
+    local legacyActive = type(AngryEra.IsLegacyRaidModeActive) == "function"
+        and AngryEra:IsLegacyRaidModeActive() == true
     if control and control.PendingRole == true then
         status = "Raid Controller: activating"
     elseif control and control.PendingRecovery == true then
@@ -4099,12 +4103,24 @@ function controllerUi:MenuEntries()
         if type(control.Leader) == "string" then
             status = status .. " (raid leader: " .. self:DisplayName(control.Leader) .. ")"
         end
+    elseif legacyActive then
+        local authority = type(AngryEra.GetProtocolDisplayAuthority) == "function"
+                and AngryEra:GetProtocolDisplayAuthority()
+            or nil
+        status = type(authority) == "table"
+                and authority.LegacyAuthority == true
+                and "Legacy Page Publisher: " .. self:DisplayName(authority.Sender)
+            or "Legacy Assistant Control: waiting for a page publisher"
     elseif leader then
         status = "Raid Controller: " .. self:DisplayName(leader) .. " (raid leader)"
     else
         status = "Raid Controller: unavailable"
     end
     entries[#entries + 1] = { text = status, isTitle = true, notCheckable = true }
+
+    if legacyActive and not control then
+        return entries
+    end
 
     if control and control.PendingRole ~= true then
         if self:IsActualLeader() then

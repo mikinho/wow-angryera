@@ -741,11 +741,12 @@ function AngryEra:OnInitialize()
                     receiveMode = {
                         type = "select",
                         order = 1,
-                        name = "Receive Shared Page Changes",
-                        desc = "Choose who may change shared pages on this installation. The raid leader controls the display unless they manually delegate Raid Controller authority.",
+                        name = "Shared Page Control",
+                        desc = "Automatic uses the raid leader or a manually granted Raid Controller when that leader's AngryEra is detected. After about 21 seconds of unanswered leader recovery requests, it temporarily allows any raid assistant to send and edit pages. Legacy enables that assistant access immediately; the strict modes never fall back.",
                         values = {
-                            standard = "Leader + Qualified Assistants",
-                            leaderOnly = "Leader Only",
+                            standard = "Automatic (Recommended)",
+                            legacy = "Any Raid Assistant (Legacy)",
+                            leaderOnly = "Leader / Raid Controller Only",
                             ignoreShared = "Ignore Shared Changes",
                         },
                         get = function(info)
@@ -761,7 +762,7 @@ function AngryEra:OnInitialize()
                         type = "toggle",
                         order = 2,
                         name = "Allow All Raid Assistants",
-                        desc = "Explicitly trust every raid assistant for non-destructive shared page changes",
+                        desc = "While Automatic is using the leader or Raid Controller, trust every raid assistant to propose non-destructive edits to the active page. Legacy already allows every raid assistant to send and edit pages.",
                         get = function(info)
                             return self:GetConfig("allowAllAssistants")
                         end,
@@ -774,7 +775,7 @@ function AngryEra:OnInitialize()
                         type = "input",
                         order = 3,
                         name = "Trusted Assistants",
-                        desc = "Names of raid assistants trusted directly for non-destructive page changes (Name-Realm, separated by spaces or commas)",
+                        desc = "While Automatic is using the leader or Raid Controller, trust these raid assistants to propose non-destructive active-page edits (Name-Realm, separated by spaces or commas). Legacy does not use this list.",
                         get = function(info)
                             return self:GetConfig("trustedPublishers")
                         end,
@@ -891,6 +892,10 @@ function AngryEra:HandleRaidControllerCommand(argument)
 
     local controllerUi = self.utils and self.utils.layout_editor and self.utils.layout_editor.RaidController or nil
     if argument == "request" then
+        if type(self.IsLegacyRaidModeActive) == "function" and self:IsLegacyRaidModeActive() then
+            self:Print("Raid Control requests are unavailable while Legacy Assistant Control is active.")
+            return false
+        end
         if controllerUi and type(controllerUi.Request) == "function" then
             return controllerUi:Request()
         end
@@ -922,6 +927,16 @@ function AngryEra:HandleRaidControllerCommand(argument)
                 .. control.Controller
                 .. (type(control.Leader) == "string" and " (granted by " .. control.Leader .. ")." or ".")
         )
+        return true
+    end
+    if type(self.IsLegacyRaidModeActive) == "function" and self:IsLegacyRaidModeActive() then
+        local authority = type(self.GetProtocolDisplayAuthority) == "function" and self:GetProtocolDisplayAuthority()
+            or nil
+        if type(authority) == "table" and authority.LegacyAuthority == true and type(authority.Sender) == "string" then
+            self:Print("Legacy Assistant Control is active. Page publisher: " .. authority.Sender .. ".")
+        else
+            self:Print("Legacy Assistant Control is active and waiting for a raid assistant to send a page.")
+        end
         return true
     end
     local leader = type(self.GetRaidLeader) == "function" and self:GetRaidLeader() or nil
