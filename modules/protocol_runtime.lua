@@ -65,6 +65,17 @@ local ACECOMM_ESCAPE = "\004"
 local protocolSession
 local boundDisplayAuthority
 local displayRecovery = {}
+local legacy = {
+    DisplayProvenance = {
+        Canonical = false,
+        Status = "unknown",
+    },
+    LeaderAddonStatus = {
+        Status = "unknown",
+    },
+    MaxDisplayResponders = 64,
+    PendingDisplayRequests = {},
+}
 local delegation = {
     Control = nil,
     ControlLeader = nil,
@@ -154,6 +165,7 @@ local ancestorContexts = {
 
 local HANDLERS
 local CancelActivePageTransfer
+local ResetSharedProposalForAuthorityChange
 
 local function Now()
     return time()
@@ -1209,6 +1221,7 @@ local function LocalCapabilities()
         if delegation:HandlersLive() then
             capabilities[protocol.DELEGATED_CONTROL_CAPABILITY] = protocol.DELEGATED_CONTROL_CAPABILITY_VERSION
         end
+        capabilities[protocol.LEGACY_AUTHORITY_CAPABILITY] = protocol.LEGACY_AUTHORITY_CAPABILITY_VERSION
         return capabilities
     end
     return {}
@@ -1351,6 +1364,7 @@ local controlCodec = {
 local BOUNDED_CONTROL_MESSAGE_TYPES = {
     CONTROL_REQUEST = true,
     DISPLAY_REQUEST = true,
+    LEGACY_DISPLAY_REQUEST = true,
     VERSION_QUERY = true,
 }
 
@@ -1515,6 +1529,7 @@ local function ResetTransportTables(preserveRetiredDisplayAuthorities, preserveD
     peerQueryOrdinals = {}
     pendingQueries = {}
     pendingDisplayRequests = {}
+    legacy.PendingDisplayRequests = {}
     pendingDisplayAuthorityHints = {}
     pendingPageRequests = {}
     pendingChangeProposals = {}
@@ -1535,6 +1550,13 @@ local function ResetTransportTables(preserveRetiredDisplayAuthorities, preserveD
     proposalFailureAnnouncements = {}
     proposalFailureAnnouncementCount = 0
     pendingDisplayAuthorityEventBoundary = nil
+    legacy.DisplayOrderWatermark = nil
+    legacy.DisplayProvenance = {
+        Canonical = false,
+        Status = "unknown",
+    }
+    legacy.PendingAuthority = nil
+    legacy.PendingDisplayProvenance = nil
     if preserveRetiredDisplayAuthorities ~= true then
         retiredDisplayAuthorities = {}
         retiredDisplayAuthorityCount = 0
@@ -1965,12 +1987,16 @@ local function EvictOldestRetiredDisplaySession(playerState)
     return true
 end
 
-local function ValidateDisplayOrder(playerState, sessionKey, sequence, sentAt)
+local function ValidateDisplayOrder(playerState, sessionKey, sequence, sentAt, legacyAuthority)
     local displaySession = playerState.DisplaySessions[sessionKey]
-    if displaySession and displaySession.Retired then
+    if displaySession and displaySession.Retired and legacyAuthority ~= true then
         return false, "stale-display-session"
     end
-    if playerState.HighestDisplaySentAt ~= nil and sentAt <= playerState.HighestDisplaySentAt then
+    if
+        legacyAuthority ~= true
+        and playerState.HighestDisplaySentAt ~= nil
+        and sentAt <= playerState.HighestDisplaySentAt
+    then
         return false, "stale-display-timestamp"
     end
     if
@@ -1982,7 +2008,7 @@ local function ValidateDisplayOrder(playerState, sessionKey, sequence, sentAt)
     end
     if
         displaySession
-        and playerState.ActiveDisplaySessionKey == sessionKey
+        and (legacyAuthority == true or playerState.ActiveDisplaySessionKey == sessionKey)
         and displaySession.HighestSequence ~= nil
         and sequence <= displaySession.HighestSequence
     then
@@ -2100,9 +2126,24 @@ local function SafeCanPublish(self, action)
     return ok and allowed == true
 end
 
+function legacy:IsLocalPublisher()
+    return boundDisplayAuthority ~= nil
+        and boundDisplayAuthority.LegacyAuthority == true
+        and boundDisplayAuthority.PlayerKey == NormalizePlayerKey(PlayerFullName())
+        and protocolSession ~= nil
+        and boundDisplayAuthority.SenderInstallationId == protocolSession.InstallationId
+        and boundDisplayAuthority.SenderSessionId == protocolSession.SessionId
+end
+
 local function IsLocalDisplayAuthority(self)
     if not SafeCanPublish(self, "display") then
         return false
+    end
+    if type(self.IsProtocolLegacyAuthorityEnabled) == "function" then
+        local called, enabled = pcall(self.IsProtocolLegacyAuthorityEnabled, self)
+        if called and enabled == true then
+            return legacy:IsLocalPublisher()
+        end
     end
     local control = delegation.Control
     if control and control.ControllerKey == NormalizePlayerKey(PlayerFullName()) then
@@ -2124,8 +2165,96 @@ local function DisplayAuthorityMatches(auth)
         and boundDisplayAuthority.SenderSessionId == auth.SenderSessionId
 end
 
-local function BindDisplayAuthority(auth)
-    if boundDisplayAuthority and not DisplayAuthorityMatches(auth) then
+legacy.OrderFields = {
+    "SentAt",
+    "PlayerKey",
+    "SenderInstallationId",
+    "SenderSessionId",
+    "Sequence",
+}
+
+function legacy:DisplayOrder(auth)
+    local playerKey = NormalizePlayerKey(auth and auth.Sender)
+    if
+        not playerKey
+        or not IsSafeInteger(auth.SentAt)
+        or type(auth.SenderInstallationId) ~= "string"
+        or type(auth.SenderSessionId) ~= "string"
+        or not IsSafeInteger(auth.Sequence)
+    then
+        return nil
+    end
+    return {
+        SentAt = auth.SentAt,
+        PlayerKey = playerKey,
+        SenderInstallationId = auth.SenderInstallationId,
+        SenderSessionId = auth.SenderSessionId,
+        Sequence = auth.Sequence,
+    }
+end
+
+function legacy:CompareDisplayOrder(left, right)
+    if not left then
+        return nil
+    end
+    if not right then
+        return 1
+    end
+    for _, field in ipairs(self.OrderFields) do
+        local leftValue = left[field]
+        local rightValue = right[field]
+        if leftValue ~= rightValue then
+            return leftValue < rightValue and -1 or 1
+        end
+    end
+    return 0
+end
+
+function legacy:SeedProtocolTimestamp(sentAt)
+    if not IsSafeInteger(sentAt) then
+        return
+    end
+    if lastProtocolSentAt == nil or sentAt > lastProtocolSentAt then
+        lastProtocolSentAt = sentAt
+    end
+    local meta = IsPlainTable(AngryAssign_Meta) and AngryAssign_Meta or nil
+    local persisted = meta and rawget(meta, "LastDisplaySentAt") or nil
+    if meta and (not IsSafeInteger(persisted) or sentAt > persisted) then
+        meta.LastDisplaySentAt = sentAt
+    end
+end
+
+function legacy:BuildDisplayProvenance(addon, auth, legacyAuthority)
+    local role
+    if type(addon.GetGroupRole) == "function" then
+        local called, resolvedRole = pcall(addon.GetGroupRole, addon, auth.Sender)
+        if called then
+            role = resolvedRole
+        end
+    end
+    local canonical = legacyAuthority ~= true or role == "leader"
+    return {
+        Canonical = canonical,
+        LegacyAuthority = legacyAuthority == true,
+        Sender = auth.Sender,
+        SenderInstallationId = auth.SenderInstallationId,
+        SenderRole = role,
+        SenderSessionId = auth.SenderSessionId,
+        Status = canonical and "canonical" or "legacy",
+    }
+end
+
+function legacy:RecordDisplayProvenance(addon, auth, legacyAuthority)
+    self.DisplayProvenance = self:BuildDisplayProvenance(addon, auth, legacyAuthority)
+end
+
+local function BindDisplayAuthority(auth, legacyAuthority)
+    if
+        boundDisplayAuthority
+        and not DisplayAuthorityMatches(auth)
+        and boundDisplayAuthority.LegacyAuthority ~= true
+        and legacyAuthority ~= true
+    then
         RetireDisplayAuthority(boundDisplayAuthority)
     end
     boundDisplayAuthority = {
@@ -2134,7 +2263,89 @@ local function BindDisplayAuthority(auth)
         SenderInstallationId = auth.SenderInstallationId,
         SenderSessionId = auth.SenderSessionId,
         MinimumSequenceExclusive = auth.MinimumSequenceExclusive,
+        LegacyAuthority = legacyAuthority == true,
     }
+end
+
+function legacy:PruneRotationInteractions(records, boundaryOrdinal)
+    for messageId, record in pairs(records) do
+        if type(record.CreatedOrdinal) ~= "number" or record.CreatedOrdinal <= boundaryOrdinal then
+            records[messageId] = nil
+        end
+    end
+end
+
+function legacy:CommitDisplayAuthority(addon, auth, payload, expectBootstrap, boundaryOrdinal)
+    local order = self:DisplayOrder(auth)
+    if not order then
+        return false, "invalid-legacy-display-order"
+    end
+    if self:CompareDisplayOrder(order, self.DisplayOrderWatermark) <= 0 then
+        return false, "stale-legacy-display"
+    end
+
+    local changed = not DisplayAuthorityMatches(auth) or boundDisplayAuthority.LegacyAuthority ~= true
+    if changed then
+        if expectBootstrap == true and type(boundaryOrdinal) == "number" then
+            self:PruneRotationInteractions(pendingDisplayRequests, boundaryOrdinal)
+            self:PruneRotationInteractions(pendingPageRequests, boundaryOrdinal)
+            self:PruneRotationInteractions(pendingChangeProposals, boundaryOrdinal)
+            self:PruneRotationInteractions(outboundDisplays, boundaryOrdinal)
+            self:PruneRotationInteractions(displayRequestReplies, boundaryOrdinal)
+            if type(addon.ResetSharedPageChangeState) == "function" then
+                pcall(addon.ResetSharedPageChangeState, addon, "display-authority-changed")
+            end
+        else
+            ResetLeaderBoundInteractions({}, false)
+            ResetSharedProposalForAuthorityChange(addon)
+        end
+        ReactivateDisplayAuthority(auth)
+        BindDisplayAuthority(auth, true)
+    end
+    boundDisplayAuthority.LegacyAuthority = true
+    boundDisplayAuthority.MinimumSequenceExclusive = nil
+    boundDisplayAuthority.LegacyDisplayReference = payload.Displayed and ReferenceFromPayload("DISPLAY", payload) or nil
+    boundDisplayAuthority.LegacyBootstrapReference = expectBootstrap == true
+            and payload.Displayed
+            and payload.PageFollows == true
+            and ReferenceFromPayload("DISPLAY", payload)
+        or nil
+    self.DisplayOrderWatermark = order
+    self:SeedProtocolTimestamp(auth.SentAt)
+    self:RecordDisplayProvenance(addon, auth, true)
+    localLeadershipTenureActive = IsLocalDisplayAuthority(addon)
+    return true, changed and "rotated" or "advanced"
+end
+
+function legacy:BootstrapMatches(auth, envelope)
+    local reference = boundDisplayAuthority and boundDisplayAuthority.LegacyBootstrapReference or nil
+    return envelope.Type == "PAGE_UPSERT"
+        and DisplayAuthorityMatches(auth)
+        and boundDisplayAuthority.LegacyAuthority == true
+        and reference ~= nil
+        and SameReference(reference, ReferenceFromPayload("PAGE_UPSERT", envelope.Payload))
+end
+
+function legacy:AssistantPageUpsertMatchesDisplay(addon, auth, envelope)
+    if
+        envelope.Type ~= "PAGE_UPSERT"
+        or not DisplayAuthorityMatches(auth)
+        or boundDisplayAuthority.LegacyAuthority ~= true
+    then
+        return true
+    end
+    local roleOk, role = pcall(addon.GetGroupRole, addon, auth.Sender)
+    if not roleOk then
+        return false
+    end
+    if role == "leader" then
+        return true
+    end
+    if role ~= "assistant" then
+        return false
+    end
+    local reference = boundDisplayAuthority.LegacyDisplayReference
+    return reference ~= nil and SameReference(reference, ReferenceFromPayload("PAGE_UPSERT", envelope.Payload))
 end
 
 local function PendingDisplayAuthorityBootstraps(auth, now)
@@ -2185,7 +2396,7 @@ local function PendingCurrentLeaderBootstraps(self, now, excludedAuthority)
     return preserved, count
 end
 
-local function ResetSharedProposalForAuthorityChange(self)
+ResetSharedProposalForAuthorityChange = function(self)
     if type(self.CancelPendingDisplayRecovery) == "function" then
         pcall(self.CancelPendingDisplayRecovery, self)
     end
@@ -2194,6 +2405,323 @@ local function ResetSharedProposalForAuthorityChange(self)
     elseif type(self.ResetDisplayPublicationState) == "function" then
         pcall(self.ResetDisplayPublicationState, self)
     end
+end
+
+function legacy:CurrentRaidLeader(addon, onlineOnly)
+    if type(addon.GetRaidLeader) ~= "function" then
+        return nil
+    end
+    local called, leader = pcall(addon.GetRaidLeader, addon, onlineOnly == true)
+    if not called or type(leader) ~= "string" or leader == "" then
+        return nil
+    end
+    return EnsureUnitFullName(leader)
+end
+
+function legacy:IsRaidGroup()
+    if type(IsInRaid) ~= "function" then
+        return false
+    end
+    local called, inRaid = pcall(IsInRaid)
+    return called and inRaid == true
+end
+
+function legacy:RecoverForcedModeAfterDelegation(addon)
+    if
+        type(addon.GetConfig) ~= "function"
+        or addon:GetConfig("receiveMode") ~= "legacy"
+        or type(addon.ProtocolReceiveModeChanged) ~= "function"
+    then
+        return false
+    end
+    local called, recovered = pcall(addon.ProtocolReceiveModeChanged, addon, nil, "legacy")
+    return called and recovered == true
+end
+
+--- Returns detached protocol evidence for the current raid leader's addon.
+-- `missing` means bounded discovery exhausted, not that the game client can
+-- prove the addon is uninstalled.
+-- @treturn table status
+function AngryEra:GetProtocolLeaderAddonStatus()
+    return CopyMap(legacy.LeaderAddonStatus)
+end
+
+--- Returns O(1) provenance for the currently retained displayed snapshot.
+-- `legacy` identifies an assistant-authored Legacy DISPLAY and remains unsafe
+-- after automatic fallback exits until a canonical DISPLAY replaces or clears it.
+-- @treturn table provenance
+function AngryEra:GetProtocolDisplayProvenance()
+    return CopyMap(legacy.PendingDisplayProvenance or legacy.DisplayProvenance)
+end
+
+--- Returns whether protected automation may trust the displayed snapshot.
+-- Actual-leader Legacy DISPLAY is canonical; assistant Legacy and unknown
+-- provenance fail closed.
+-- @treturn boolean canonical
+function AngryEra:IsProtocolDisplayedSnapshotCanonical()
+    local provenance = legacy.PendingDisplayProvenance or legacy.DisplayProvenance
+    return provenance.Canonical == true
+end
+
+--- Records the trust level of an exact local display selection immediately.
+-- Local activation precedes debounced transport, so protected automation must
+-- not retain provenance from the previously displayed snapshot in that gap.
+-- @tparam[opt] table options Selection metadata.
+-- @treturn boolean recorded
+-- @treturn table provenance
+function AngryEra:ObserveProtocolLocalDisplaySelection(options)
+    local sender = PlayerFullName()
+    if not protocolSession or type(sender) ~= "string" or sender == "" then
+        legacy.DisplayProvenance = {
+            Canonical = false,
+            Status = "unknown",
+        }
+        return false, CopyMap(legacy.DisplayProvenance)
+    end
+    local legacyAuthority = IsPlainTable(options) and options.LegacyAuthority == true
+    local auth = {
+        Sender = sender,
+        SenderInstallationId = protocolSession.InstallationId,
+        SenderSessionId = protocolSession.SessionId,
+    }
+    legacy:RecordDisplayProvenance(self, auth, legacyAuthority)
+    return true, CopyMap(legacy.DisplayProvenance)
+end
+
+--- Resets leader-addon evidence at a hard group or leader boundary.
+-- A local raid leader is present by definition; a remote leader starts unknown.
+-- @treturn table status
+function AngryEra:ResetProtocolLeaderAddonStatus()
+    local leader = legacy:CurrentRaidLeader(self)
+    local leaderKey = NormalizePlayerKey(leader)
+    local localKey = NormalizePlayerKey(PlayerFullName())
+    legacy.LeaderAddonStatus = {
+        Leader = leader,
+        LeaderKey = leaderKey,
+        Status = leaderKey ~= nil and leaderKey == localKey and "present" or "unknown",
+    }
+    legacy.DisplayProvenance = {
+        Canonical = false,
+        Status = "unknown",
+    }
+    legacy.PendingAuthority = nil
+    legacy.PendingDisplayProvenance = nil
+    if legacy.LeaderAddonStatus.Status == "present" and protocolSession then
+        legacy.LeaderAddonStatus.SenderInstallationId = protocolSession.InstallationId
+        legacy.LeaderAddonStatus.SenderSessionId = protocolSession.SessionId
+    end
+    return CopyMap(legacy.LeaderAddonStatus)
+end
+
+--- Returns whether protocol transport should accept rotating legacy authority.
+-- Receiver mode `legacy` forces it; `standard` enters it only after bounded
+-- leader discovery reports missing. Strict and ignore modes never enter it.
+-- Delegated-control state remains a fail-closed authority barrier.
+-- @treturn boolean enabled
+function AngryEra:IsProtocolLegacyAuthorityEnabled()
+    if
+        not legacy:IsRaidGroup()
+        or delegation.Control ~= nil
+        or delegation.PendingGrant ~= nil
+        or delegation.RecoveryBarrier ~= nil
+    then
+        return false
+    end
+    local receiveMode = type(self.GetConfig) == "function" and self:GetConfig("receiveMode") or "standard"
+    if receiveMode == "legacy" then
+        return true
+    end
+    return receiveMode == "standard" and legacy.LeaderAddonStatus.Status == "missing"
+end
+
+--- Returns whether the local roster role may initiate a legacy display takeover.
+-- @treturn boolean allowed
+function AngryEra:CanInitiateProtocolLegacyAuthority()
+    if not self:IsProtocolLegacyAuthorityEnabled() or type(self.GetGroupRole) ~= "function" then
+        return false
+    end
+    local called, role = pcall(self.GetGroupRole, self, PlayerFullName())
+    return called and (role == "leader" or role == "assistant")
+end
+
+function legacy:LeaderAddonCandidate(addon, auth)
+    local leader = self:CurrentRaidLeader(addon)
+    local leaderKey = NormalizePlayerKey(leader)
+    if not leaderKey or leaderKey ~= NormalizePlayerKey(auth and auth.Sender) then
+        return nil
+    end
+
+    local receiveMode = type(addon.GetConfig) == "function" and addon:GetConfig("receiveMode") or "standard"
+    return {
+        ExitsAutomaticLegacy = receiveMode == "standard"
+            and self.LeaderAddonStatus.Status == "missing"
+            and addon:IsProtocolLegacyAuthorityEnabled(),
+        Leader = leader,
+        LeaderKey = leaderKey,
+    }
+end
+
+function legacy:NotifyAuthorityModeChanged(addon)
+    if type(addon.PermissionsUpdated) == "function" then
+        pcall(addon.PermissionsUpdated, addon)
+    end
+    if type(addon.UpdateRaidControllerControls) == "function" then
+        pcall(addon.UpdateRaidControllerControls, addon)
+    end
+end
+
+function legacy:RetireCanonicalDiscovery()
+    pendingDisplayRequests = {}
+    pendingDisplayAuthorityHints = {}
+
+    local authority = boundDisplayAuthority
+    local reference = authority and authority.LegacyAuthority == true and authority.LegacyDisplayReference or nil
+    for messageId, pending in pairs(pendingPageRequests) do
+        local belongsToCurrentLegacyDisplay = reference ~= nil
+            and pending.TargetKey == authority.PlayerKey
+            and pending.SenderInstallationId == authority.SenderInstallationId
+            and pending.SenderSessionId == authority.SenderSessionId
+            and SameReference(pending, reference)
+        if not belongsToCurrentLegacyDisplay then
+            pendingPageRequests[messageId] = nil
+        end
+    end
+end
+
+function legacy:CommitLeaderAddon(addon, auth, messageType, candidate, boundaryOrdinal)
+    local leader = self:CurrentRaidLeader(addon)
+    local leaderKey = NormalizePlayerKey(leader)
+    if
+        not IsPlainTable(candidate)
+        or not leaderKey
+        or leaderKey ~= candidate.LeaderKey
+        or leaderKey ~= NormalizePlayerKey(auth and auth.Sender)
+    then
+        return false, false
+    end
+
+    self.LeaderAddonStatus = {
+        Leader = leader,
+        LeaderKey = leaderKey,
+        SenderInstallationId = auth.SenderInstallationId,
+        SenderSessionId = auth.SenderSessionId,
+        Status = "present",
+    }
+    local exitedAutomaticLegacy = candidate.ExitsAutomaticLegacy == true
+        and not addon:IsProtocolLegacyAuthorityEnabled()
+    if exitedAutomaticLegacy then
+        local preserved = PendingCurrentLeaderBootstraps(addon, Now())
+        if boundDisplayAuthority and boundDisplayAuthority.LegacyAuthority == true then
+            if messageType == "DISPLAY" and type(boundaryOrdinal) == "number" then
+                for messageId, pending in pairs(pendingDisplayRequests) do
+                    if type(pending.CreatedOrdinal) == "number" and pending.CreatedOrdinal > boundaryOrdinal then
+                        preserved[messageId] = pending
+                    end
+                end
+                pendingDisplayRequests = preserved
+                self:PruneRotationInteractions(pendingPageRequests, boundaryOrdinal)
+                self:PruneRotationInteractions(pendingChangeProposals, boundaryOrdinal)
+                self:PruneRotationInteractions(outboundDisplays, boundaryOrdinal)
+                self:PruneRotationInteractions(displayRequestReplies, boundaryOrdinal)
+                boundDisplayAuthority = nil
+                if type(addon.ResetSharedPageChangeState) == "function" then
+                    pcall(addon.ResetSharedPageChangeState, addon, "authority-session-change")
+                end
+            else
+                ResetLeaderBoundInteractions(preserved, false)
+                ResetSharedProposalForAuthorityChange(addon)
+            end
+        end
+        self.DisplayOrderWatermark = nil
+        localLeadershipTenureActive = false
+        if
+            messageType ~= "DISPLAY"
+            and messageType ~= "VERSION_QUERY"
+            and type(addon.SendProtocolDisplayRequest) == "function"
+        then
+            pcall(addon.SendProtocolDisplayRequest, addon, leader)
+        end
+        self:NotifyAuthorityModeChanged(addon)
+    end
+    return true, exitedAutomaticLegacy
+end
+
+--- Marks one still-current remote raid leader unavailable after bounded
+-- discovery exhausts. The exact-name guard makes stale watchdog callbacks inert.
+-- @tparam string expectedLeader Leader targeted by the exhausted watchdog.
+-- @treturn boolean changed
+-- @treturn string status
+function AngryEra:MarkProtocolLeaderAddonUnavailable(expectedLeader)
+    local leader = legacy:CurrentRaidLeader(self)
+    local leaderKey = NormalizePlayerKey(leader)
+    if
+        not legacy:IsRaidGroup()
+        or not leaderKey
+        or leaderKey ~= NormalizePlayerKey(expectedLeader)
+        or leaderKey == NormalizePlayerKey(PlayerFullName())
+    then
+        return false, "leader-changed"
+    end
+    if delegation.Control ~= nil or delegation.PendingGrant ~= nil or delegation.RecoveryBarrier ~= nil then
+        return false, "delegated-control-active"
+    end
+
+    local legacyWasEnabled = self:IsProtocolLegacyAuthorityEnabled()
+    local changed = legacy.LeaderAddonStatus.Status ~= "missing" or legacy.LeaderAddonStatus.LeaderKey ~= leaderKey
+    legacy.LeaderAddonStatus = {
+        Leader = leader,
+        LeaderKey = leaderKey,
+        Status = "missing",
+    }
+    if changed and boundDisplayAuthority and boundDisplayAuthority.LegacyAuthority ~= true then
+        local preserved = PendingCurrentLeaderBootstraps(self, Now())
+        ResetLeaderBoundInteractions(preserved, false)
+        ResetSharedProposalForAuthorityChange(self)
+        localLeadershipTenureActive = false
+    end
+    if changed and not legacyWasEnabled and self:IsProtocolLegacyAuthorityEnabled() then
+        legacy:NotifyAuthorityModeChanged(self)
+    end
+    return changed, "missing"
+end
+
+--- Reconciles transport authority after the receiver policy changes.
+-- Forced Legacy may not retain a canonical binding, while leaving all Legacy
+-- authorization clears its exact publisher and ordering watermark.
+function AngryEra:ProtocolReceiveModeChanged(previousMode, receiveMode)
+    receiveMode = receiveMode or (type(self.GetConfig) == "function" and self:GetConfig("receiveMode"))
+    local enabled = self:IsProtocolLegacyAuthorityEnabled()
+    local legacyBound = boundDisplayAuthority and boundDisplayAuthority.LegacyAuthority == true
+    local enteringForcedLegacy = receiveMode == "legacy" and previousMode ~= "legacy"
+    if enteringForcedLegacy then
+        if type(self.CancelDisplayRequestWatchdog) == "function" then
+            pcall(self.CancelDisplayRequestWatchdog, self)
+        end
+        legacy:RetireCanonicalDiscovery()
+    end
+    if (enabled and boundDisplayAuthority and not legacyBound) or (not enabled and legacyBound) then
+        ResetLeaderBoundInteractions({}, false)
+        ResetSharedProposalForAuthorityChange(self)
+        localLeadershipTenureActive = false
+    elseif enteringForcedLegacy and not legacyBound then
+        ResetSharedProposalForAuthorityChange(self)
+    end
+    if not enabled then
+        legacy.DisplayOrderWatermark = nil
+        legacy.PendingDisplayRequests = {}
+    end
+    if receiveMode == "legacy" and enabled and type(self.SendProtocolLegacyDisplayRequest) == "function" then
+        return self:SendProtocolLegacyDisplayRequest()
+    end
+    if
+        previousMode == "legacy"
+        and not enabled
+        and receiveMode ~= "ignoreShared"
+        and type(self.SendRequestDisplay) == "function"
+    then
+        return self:SendRequestDisplay()
+    end
+    return true
 end
 
 function delegation:NotifyChanged(addon, reason)
@@ -2614,23 +3142,24 @@ function delegation:ApplyGrant(addon, leaderAuth, payload, options)
         return false, "controller-role-pending"
     end
 
+    local receiveMode = type(addon.GetConfig) == "function" and addon:GetConfig("receiveMode") or nil
     if
         control.ControllerKey == NormalizePlayerKey(PlayerFullName())
-        and type(addon.GetConfig) == "function"
-        and addon:GetConfig("receiveMode") == "ignoreShared"
+        and (receiveMode == "ignoreShared" or receiveMode == "legacy")
     then
         if type(addon.SetConfig) ~= "function" then
             return false, "raid-controller-sharing-required"
         end
         local changed = pcall(addon.SetConfig, addon, "receiveMode", "standard")
-        if not changed or type(addon.GetConfig) ~= "function" or addon:GetConfig("receiveMode") == "ignoreShared" then
+        receiveMode = type(addon.GetConfig) == "function" and addon:GetConfig("receiveMode") or nil
+        if not changed or receiveMode == "ignoreShared" or receiveMode == "legacy" then
             return false, "raid-controller-sharing-required"
         end
         if type(addon.Print) == "function" then
             pcall(
                 addon.Print,
                 addon,
-                "The Raid Controller must accept shared changes. Receive mode was reset to Leader + Qualified Assistants."
+                "The Raid Controller must accept shared changes. Receive mode was reset to Automatic."
             )
         end
     end
@@ -2720,6 +3249,7 @@ function delegation:ApplyRevoke(addon, leaderAuth, grantId, reason)
     BindDisplayAuthority(leaderBinding)
     localLeadershipTenureActive = IsLocalDisplayAuthority(addon)
     self:NotifyChanged(addon, reason or "raid-controller-revoked")
+    legacy:RecoverForcedModeAfterDelegation(addon)
     if needsRetarget and not IsLocalDisplayAuthority(addon) and type(addon.SendRequestDisplay) == "function" then
         pcall(addon.SendRequestDisplay, addon)
     end
@@ -2752,6 +3282,7 @@ function delegation:Clear(addon, reason, nextLeaderAuth)
     end
     localLeadershipTenureActive = IsLocalDisplayAuthority(addon)
     self:NotifyChanged(addon, reason or "raid-controller-cleared")
+    legacy:RecoverForcedModeAfterDelegation(addon)
     return true, CopyMap(control)
 end
 
@@ -2950,11 +3481,12 @@ local function RefreshDisplayAuthorityFromVersionQuery(self, auth)
 
     local now = Now()
     local preserved, exactSession, targetOnly = PendingDisplayAuthorityBootstraps(auth, now)
+    local retainedPending = next(preserved) ~= nil
     if exactSession and not targetOnly and boundDisplayAuthority == nil then
         return false
     end
 
-    if next(preserved) ~= nil then
+    if retainedPending then
         ResetLeaderBoundInteractions(preserved, boundDisplayAuthority ~= nil)
         for _, pending in pairs(preserved) do
             pending.SenderInstallationId = auth.SenderInstallationId
@@ -2962,11 +3494,19 @@ local function RefreshDisplayAuthorityFromVersionQuery(self, auth)
         end
         MarkPendingDisplayAuthorityEventBoundary(auth, now)
         ResetSharedProposalForAuthorityChange(self)
-        return true
+        -- A target-only request may have been sent while this leader's addon
+        -- was absent. Preserve it for a racing reply, but the authenticated
+        -- VERSION_QUERY must also trigger one request the announced session
+        -- is known to have had a chance to receive.
+        if exactSession then
+            return true
+        end
     end
 
-    ResetLeaderBoundInteractions({}, boundDisplayAuthority ~= nil)
-    ResetSharedProposalForAuthorityChange(self)
+    if not retainedPending then
+        ResetLeaderBoundInteractions({}, boundDisplayAuthority ~= nil)
+        ResetSharedProposalForAuthorityChange(self)
+    end
     local requested
     local messageId
     if type(self.SendRequestDisplay) == "function" then
@@ -3008,7 +3548,34 @@ function delegation:CanRecoverRetiredLeader(addon, auth, envelope, correlationKi
         and NormalizePlayerKey(addon:GetRaidLeader()) == NormalizePlayerKey(auth and auth.Sender)
 end
 
-local function ValidateDisplayAuthorityTenure(self, auth, envelope, correlationKind)
+local function ValidateDisplayAuthorityTenure(self, auth, envelope, correlationKind, leaderLegacyExit)
+    if leaderLegacyExit and envelope.Type == "DISPLAY" then
+        return true, nil, true
+    end
+    if envelope.Type == "DISPLAY" and envelope.Payload.LegacyAuthority == true then
+        if not self:IsProtocolLegacyAuthorityEnabled() then
+            return false, "legacy-authority-disabled"
+        end
+        local roleOk, role = pcall(self.GetGroupRole, self, auth.Sender)
+        if not roleOk or role ~= "leader" and role ~= "assistant" then
+            return false, "unauthorized-legacy-authority"
+        end
+        local order = legacy:DisplayOrder(auth)
+        if not order or legacy:CompareDisplayOrder(order, legacy.DisplayOrderWatermark) <= 0 then
+            return false, "stale-legacy-display"
+        end
+        return true, nil, false, true
+    end
+    if
+        envelope.Type == "DISPLAY"
+        and boundDisplayAuthority ~= nil
+        and boundDisplayAuthority.LegacyAuthority == true
+    then
+        return false, "missing-legacy-authority"
+    end
+    if envelope.Type == "PAGE_UPSERT" and not legacy:AssistantPageUpsertMatchesDisplay(self, auth, envelope) then
+        return false, "legacy-page-not-active"
+    end
     if not LEADER_TENURE_MESSAGE_TYPES[envelope.Type] or IsLocalDisplayAuthority(self) then
         return true, nil, false
     end
@@ -3063,7 +3630,11 @@ end
 local function RequiredAction(messageType)
     if messageType == "VERSION_QUERY" or messageType == "VERSION" then
         return "version"
-    elseif messageType == "DISPLAY_REQUEST" or messageType == "PAGE_REQUEST" then
+    elseif
+        messageType == "DISPLAY_REQUEST"
+        or messageType == "LEGACY_DISPLAY_REQUEST"
+        or messageType == "PAGE_REQUEST"
+    then
         return "request"
     elseif messageType == "DISPLAY" then
         return "display"
@@ -3127,6 +3698,49 @@ local function OutboundDisplayMatches(record, auth, reference)
     return record.Responders[senderKey] ~= true
 end
 
+function legacy:ResponderKey(auth)
+    local playerKey = NormalizePlayerKey(auth and auth.Sender)
+    if not playerKey or type(auth.SenderInstallationId) ~= "string" or type(auth.SenderSessionId) ~= "string" then
+        return nil
+    end
+    return table.concat({ playerKey, auth.SenderInstallationId, auth.SenderSessionId }, "\0")
+end
+
+function legacy:PendingDisplayMatches(record, auth)
+    if not IsPlainTable(record) or not IsPlainTable(record.Responders) then
+        return false
+    end
+    local responderKey = self:ResponderKey(auth)
+    local responder = responderKey and record.Responders[responderKey] or nil
+    if not responderKey or responder and responder.DisplayReceived == true then
+        return false
+    end
+    return responder ~= nil or (record.ResponderCount or 0) < self.MaxDisplayResponders
+end
+
+function legacy:RememberAcceptedResponse(record, auth, envelope)
+    if not IsPlainTable(record) or not IsPlainTable(record.Responders) then
+        return false
+    end
+    local responderKey = self:ResponderKey(auth)
+    if not responderKey then
+        return false
+    end
+    local responder = record.Responders[responderKey]
+    if not responder then
+        if (record.ResponderCount or 0) >= self.MaxDisplayResponders then
+            return false
+        end
+        responder = {}
+        record.Responders[responderKey] = responder
+        record.ResponderCount = (record.ResponderCount or 0) + 1
+    end
+    if envelope.Type == "DISPLAY" then
+        responder.DisplayReceived = true
+    end
+    return true
+end
+
 local function CurrentDisplayThrottleKey(self, auth)
     local reference
     if type(self.GetActiveDisplayReference) == "function" then
@@ -3168,6 +3782,7 @@ end
 local function ValidateChannelAndCorrelation(auth, channel, envelope, now)
     CleanupPendingQueries(now)
     CleanupRecords(pendingDisplayRequests, now)
+    CleanupRecords(legacy.PendingDisplayRequests, now)
     CleanupRecords(pendingPageRequests, now)
     CleanupRecords(pendingChangeProposals, now)
     CleanupRecords(delegation.Outgoing, now)
@@ -3248,6 +3863,13 @@ local function ValidateChannelAndCorrelation(auth, channel, envelope, now)
         if replyTo ~= nil then
             return false, "unexpected-reply-to"
         end
+    elseif messageType == "LEGACY_DISPLAY_REQUEST" then
+        if not IsCurrentGroupChannel(channel) then
+            return false, "invalid-channel"
+        end
+        if replyTo ~= nil then
+            return false, "unexpected-reply-to"
+        end
     elseif messageType == "DISPLAY" then
         if IsCurrentGroupChannel(channel) then
             if replyTo ~= nil then
@@ -3255,12 +3877,21 @@ local function ValidateChannelAndCorrelation(auth, channel, envelope, now)
             end
         elseif channel == "WHISPER" then
             local pending = replyTo and pendingDisplayRequests[replyTo]
+            local legacyPending = replyTo and legacy.PendingDisplayRequests[replyTo]
             local reference = ReferenceFromPayload(messageType, envelope.Payload)
-            if not pending or not PendingDisplayRequestMatches(pending, auth, reference) then
+            if pending and PendingDisplayRequestMatches(pending, auth, reference) then
+                correlationKind = "display-request"
+                correlationRecord = pending
+            elseif
+                legacyPending
+                and envelope.Payload.LegacyAuthority == true
+                and legacy:PendingDisplayMatches(legacyPending, auth)
+            then
+                correlationKind = "legacy-display-request"
+                correlationRecord = legacyPending
+            else
                 return false, "uncorrelated-reply"
             end
-            correlationKind = "display-request"
-            correlationRecord = pending
         else
             return false, "invalid-channel"
         end
@@ -3483,6 +4114,9 @@ local function ValidateActiveSendOptions(options)
         return nil, "invalid-options"
     end
     options = options or {}
+    if options.LegacyAuthority ~= nil and type(options.LegacyAuthority) ~= "boolean" then
+        return nil, "invalid-legacy-authority-option"
+    end
     local channel = options.Channel or GroupChannel()
     if channel == "WHISPER" then
         if type(options.Target) ~= "string" or options.Target == "" then
@@ -3501,6 +4135,7 @@ local function ValidateActiveSendOptions(options)
         Target = options.Target,
         ReplyTo = options.ReplyTo,
         Priority = options.Priority,
+        LegacyAuthority = options.LegacyAuthority == true,
         RecipientInstallationId = options.RecipientInstallationId,
         RecipientSessionId = options.RecipientSessionId,
     }
@@ -3557,6 +4192,7 @@ function AngryEra:StartProtocolSession(sessionId)
 
     protocolSession = session
     boundDisplayAuthority = nil
+    self:ResetProtocolLeaderAddonStatus()
     localLeadershipTenureActive = IsLocalDisplayAuthority(self)
     return true
 end
@@ -3575,6 +4211,11 @@ end
 function AngryEra:RefreshProtocolLeadershipTenure(sessionId, forceLocalRotation)
     if not protocolSession then
         return false, "session-not-started"
+    end
+
+    local currentLeaderKey = NormalizePlayerKey(legacy:CurrentRaidLeader(self))
+    if currentLeaderKey ~= legacy.LeaderAddonStatus.LeaderKey then
+        self:ResetProtocolLeaderAddonStatus()
     end
 
     self:ReconcileDelegatedRaidControl("group-roster-updated")
@@ -3719,6 +4360,7 @@ function AngryEra:ResetProtocolPeers()
     if type(self.ResetDisplayPublicationState) == "function" then
         pcall(self.ResetDisplayPublicationState, self)
     end
+    self:ResetProtocolLeaderAddonStatus()
 end
 
 --- Returns a detached copy of the current session-only Raid Controller lease.
@@ -4965,6 +5607,39 @@ function AngryEra:SendProtocolDisplayRequest(target)
     return true, messageId
 end
 
+--- Broadcasts one bounded recovery request for the current Legacy display.
+-- An unexpired request is reused so group events cannot create a polling loop.
+-- @treturn boolean sentOrPending
+-- @treturn string messageIdOrError
+function AngryEra:SendProtocolLegacyDisplayRequest()
+    if not self:IsProtocolLegacyAuthorityEnabled() then
+        return false, "legacy-authority-disabled"
+    end
+    local now = Now()
+    CleanupRecords(legacy.PendingDisplayRequests, now)
+    local pendingMessageId = next(legacy.PendingDisplayRequests)
+    if pendingMessageId then
+        return true, pendingMessageId
+    end
+
+    local sent, messageId = self:SendProtocolMessage("LEGACY_DISPLAY_REQUEST", {}, {
+        Priority = "ALERT",
+    })
+    if not sent then
+        return false, messageId
+    end
+    local remembered, rememberError = RememberInteraction(legacy.PendingDisplayRequests, messageId, {
+        OwnerKey = "*",
+        ResponderCount = 0,
+        Responders = {},
+    }, now)
+    if not remembered then
+        return false, rememberError
+    end
+    legacy.PendingDisplayRequests[messageId].ExpiresAt = now + ACTIVE_PAGE_CORRELATION_TTL_SECONDS
+    return true, messageId
+end
+
 -- Exact page retries inherit their triggering display-recovery generation. If
 -- its DISPLAY_REQUEST leg is complete, recover the ordinal from a sibling.
 function displayRecovery.PageRequestRecoveryOrdinal(displayEnvelope, targetKey, messageId)
@@ -5068,11 +5743,16 @@ function ancestorContexts:AttemptPendingDisplayRequest(selfAddon, pending)
 
     local auth = pending.Auth
     local roleOk, role = pcall(selfAddon.GetGroupRole, selfAddon, auth.Sender)
+    local pendingLegacyAuthority = legacy.PendingAuthority
+    local pendingLegacyPageAuthorized = pendingLegacyAuthority ~= nil
+        and NormalizePlayerKey(pendingLegacyAuthority.Sender) == NormalizePlayerKey(auth.Sender)
+        and pendingLegacyAuthority.SenderInstallationId == auth.SenderInstallationId
+        and pendingLegacyAuthority.SenderSessionId == auth.SenderSessionId
     if
         not roleOk
         or role == "absent"
         or not SafeCanReceive(selfAddon, auth.Sender, "display")
-        or not SafeCanReceive(selfAddon, auth.Sender, "pageUpsert")
+        or (not pendingLegacyPageAuthorized and not SafeCanReceive(selfAddon, auth.Sender, "pageUpsert"))
     then
         return false, "unauthorized"
     end
@@ -5228,18 +5908,44 @@ end
 --- Sends DISPLAY as a group publication or correlated whisper.
 -- Sent display references are retained briefly to authenticate PAGE_REQUEST.
 function AngryEra:SendProtocolDisplay(payload, options)
-    if not SafeCanPublish(self, "display") then
-        return false, "unauthorized"
-    end
     local safeOptions, optionsError = ValidateActiveSendOptions(options)
     if not safeOptions then
         return false, optionsError
     end
+    local legacyEnabled = self:IsProtocolLegacyAuthorityEnabled()
+    local legacyTakeover = safeOptions.LegacyAuthority == true
+    local localLegacyPublisher = legacy:IsLocalPublisher()
+    if legacyTakeover and not self:CanInitiateProtocolLegacyAuthority() then
+        return false, "unauthorized"
+    end
+    if legacyEnabled and not legacyTakeover and not localLegacyPublisher then
+        return false, "unauthorized"
+    end
+    if not legacyEnabled and legacyTakeover then
+        return false, "legacy-authority-disabled"
+    end
+    if not SafeCanPublish(self, "display") then
+        return false, "unauthorized"
+    end
+    local legacyPublication = legacyEnabled and (legacyTakeover or localLegacyPublisher)
     local wirePayload = CopyMap(payload)
     wirePayload.ActivePageChanges = ActivePageChangeHandlersLive() and true or nil
-    local sent, messageId = self:SendProtocolMessage("DISPLAY", wirePayload, safeOptions)
+    wirePayload.LegacyAuthority = legacyPublication and true or nil
+    local sent, messageId, sentAt = self:SendProtocolMessage("DISPLAY", wirePayload, safeOptions)
     if not sent then
         return false, messageId
+    end
+
+    if IsCurrentGroupChannel(safeOptions.Channel) and safeOptions.Target == nil then
+        local auth = delegation:LocalAuth(messageId, sentAt)
+        if legacyPublication then
+            local committed, commitError = legacy:CommitDisplayAuthority(self, auth, wirePayload, false)
+            if not committed then
+                return false, commitError
+            end
+        else
+            legacy:RecordDisplayProvenance(self, auth, false)
+        end
     end
 
     local targetKey = safeOptions.Target and NormalizePlayerKey(safeOptions.Target) or nil
@@ -5371,7 +6077,10 @@ end
 
 function AngryEra:HandleProtocolVersionQuery(auth, _, envelope)
     local now = Now()
-    if not delegation.Control or delegation:ControllerAuthMatches(auth) then
+    if
+        not self:IsProtocolLegacyAuthorityEnabled()
+        and (not delegation.Control or delegation:ControllerAuthMatches(auth))
+    then
         RefreshDisplayAuthorityFromVersionQuery(self, auth)
     end
     if lastVersionReplyGlobalAt and now - lastVersionReplyGlobalAt < REPLY_THROTTLE_SECONDS then
@@ -5448,6 +6157,9 @@ local function RememberDisplayCapabilities(auth, payload, now)
     local capabilities = existing and CopyMap(existing.Capabilities) or {}
     if payload.ActivePageChanges == true then
         capabilities[protocol.ACTIVE_PAGE_CHANGES_CAPABILITY] = protocol.ACTIVE_PAGE_CHANGES_CAPABILITY_VERSION
+    end
+    if payload.LegacyAuthority == true then
+        capabilities[protocol.LEGACY_AUTHORITY_CAPABILITY] = protocol.LEGACY_AUTHORITY_CAPABILITY_VERSION
     end
     peers[senderKey] = {
         Sender = auth.Sender,
@@ -5584,6 +6296,44 @@ function AngryEra:HandleProtocolDisplayRequest(auth, _, envelope)
         ReplyTo = envelope.MessageId,
         RecipientInstallationId = auth.SenderInstallationId,
         RecipientSessionId = auth.SenderSessionId,
+    })
+    return sent, result
+end
+
+--- Replies to group Legacy recovery only from the exact current publisher.
+-- The response is DISPLAY-only. A cache miss requests PAGE_UPSERT through the
+-- existing post-binding PAGE_REQUEST path, avoiding cross-prefix reordering.
+function AngryEra:HandleProtocolLegacyDisplayRequest(auth, _, envelope)
+    if not self:IsProtocolLegacyAuthorityEnabled() or not IsLocalDisplayAuthority(self) then
+        return false, "not-display-authority"
+    end
+    local now = Now()
+    CleanupRecords(displayRequestReplies, now)
+    local throttleKey = "legacy\0" .. CurrentDisplayThrottleKey(self, auth)
+    if displayRequestReplies[throttleKey] then
+        return false, "throttled"
+    end
+    local remembered, rememberError = RememberInteraction(displayRequestReplies, throttleKey, {
+        OwnerKey = NormalizePlayerKey(auth.Sender),
+    }, now)
+    if not remembered then
+        return false, rememberError
+    end
+    displayRequestReplies[throttleKey].ExpiresAt = now + REPLY_THROTTLE_SECONDS
+
+    local plan, planError = self:BuildActiveDisplayRequestResponse(auth, envelope.Payload)
+    if not plan then
+        return false, planError
+    end
+    local displayPayload = CopyMap(plan.Payload)
+    displayPayload.PageFollows = nil
+    local sent, result = self:SendProtocolDisplay(displayPayload, {
+        Channel = "WHISPER",
+        LegacyAuthority = true,
+        RecipientInstallationId = auth.SenderInstallationId,
+        RecipientSessionId = auth.SenderSessionId,
+        ReplyTo = envelope.MessageId,
+        Target = auth.Sender,
     })
     return sent, result
 end
@@ -5752,6 +6502,10 @@ function AngryEra:HandleProtocolPageUpsert(auth, channel, envelope, correlationK
         accepted, result, warning = self:AcceptActivePageUpsert(auth, envelope.Payload, {
             CorrelatedReply = true,
             AuthorityBootstrap = authorityBootstrap == true,
+        })
+    elseif authorityBootstrap == true then
+        accepted, result, warning = self:AcceptActivePageUpsert(auth, envelope.Payload, {
+            AuthorityBootstrap = true,
         })
     else
         accepted, result, warning = self:AcceptActivePageUpsert(auth, envelope.Payload)
@@ -6089,6 +6843,7 @@ HANDLERS = {
     VERSION_QUERY = "HandleProtocolVersionQuery",
     VERSION = "HandleProtocolVersion",
     DISPLAY_REQUEST = "HandleProtocolDisplayRequest",
+    LEGACY_DISPLAY_REQUEST = "HandleProtocolLegacyDisplayRequest",
     DISPLAY = "HandleProtocolDisplay",
     PAGE_REQUEST = "HandleProtocolPageRequest",
     PAGE_UPSERT = "HandleProtocolPageUpsert",
@@ -6143,9 +6898,13 @@ function AngryEra:ReceiveProtocolMessage(prefix, data, channel, sender)
             and (not SafeCanReceive(self, sender, "pageUpsert") or not SafeCanReceive(self, sender, "display"))
         )
     )
-    local deferredLeaderRecoveryAuthorization = delegation.Control ~= nil
-        and role == "leader"
-        and (prefix == protocol.DISPLAY_PREFIX or prefix == protocol.PAGE_PREFIX)
+    local deferredLeaderRecoveryAuthorization = role == "leader"
+        and (delegation.Control ~= nil or self:IsProtocolLegacyAuthorityEnabled())
+        and (
+            prefix == protocol.DISPLAY_PREFIX
+            or prefix == protocol.PAGE_PREFIX
+            or prefix == protocol.ACTIVE_PAGE_PREFIX
+        )
     if compactAuthorizationFailed and not deferredLeaderRecoveryAuthorization then
         return false, "unauthorized"
     end
@@ -6310,6 +7069,9 @@ function AngryEra:ReceiveProtocolMessage(prefix, data, channel, sender)
         return false, "stale-change-proposal"
     end
 
+    local leaderAddonCandidate = role == "leader" and legacy:LeaderAddonCandidate(self, auth) or nil
+    local leaderLegacyExitCandidate = leaderAddonCandidate and leaderAddonCandidate.ExitsAutomaticLegacy == true
+
     local leaderReplacement = delegation:IsActualLeaderReplacement(self, auth, envelope)
     if leaderReplacement and correlationKind == "display-request" then
         local recovered, recoveryError =
@@ -6329,11 +7091,10 @@ function AngryEra:ReceiveProtocolMessage(prefix, data, channel, sender)
     end
     local versionQueryFromLeader = envelope.Type == "VERSION_QUERY" and role == "leader"
     if versionQueryFromLeader then
-        local observed, observeError = delegation:ObserveLeaderSession(self, auth)
-        if not observed then
-            return false, observeError
+        local validLeaderSession, leaderSessionError = delegation:ValidateLeaderSession(auth, false)
+        if not validLeaderSession then
+            return false, leaderSessionError
         end
-        delegation:ReconcileOutgoingLeaderSession(self, auth)
     end
     -- Assistant queries are diagnostics. A Blizzard-leader query becomes a
     -- display-authority signal only when no exact delegated controller remains.
@@ -6348,6 +7109,7 @@ function AngryEra:ReceiveProtocolMessage(prefix, data, channel, sender)
     if
         not IsLocalDisplayAuthority(self)
         and (versionQueryFromAuthority or LEADER_TENURE_MESSAGE_TYPES[envelope.Type])
+        and not leaderLegacyExitCandidate
         and IsStaleDisplayAuthoritySignal(auth)
     then
         return false, "stale-display-authority"
@@ -6366,8 +7128,8 @@ function AngryEra:ReceiveProtocolMessage(prefix, data, channel, sender)
     if not controlOrderValid then
         return false, controlOrderError
     end
-    local tenureValid, tenureError, bindDisplayAuthority =
-        ValidateDisplayAuthorityTenure(self, auth, envelope, correlationKind)
+    local tenureValid, tenureError, bindDisplayAuthority, legacyRotation =
+        ValidateDisplayAuthorityTenure(self, auth, envelope, correlationKind, leaderLegacyExitCandidate)
     if not tenureValid then
         local recoverySent
         local recoveryStatus
@@ -6411,7 +7173,7 @@ function AngryEra:ReceiveProtocolMessage(prefix, data, channel, sender)
     end
     if envelope.Type == "DISPLAY" then
         local displaySession = replayPlayer.DisplaySessions[replaySessionKey]
-        if displaySession and displaySession.Retired then
+        if displaySession and displaySession.Retired and not leaderLegacyExitCandidate and not legacyRotation then
             return false, "stale-display-session"
         end
     end
@@ -6423,7 +7185,7 @@ function AngryEra:ReceiveProtocolMessage(prefix, data, channel, sender)
     end
     if envelope.Type == "DISPLAY" then
         local displayOrderValid, displayOrderError =
-            ValidateDisplayOrder(replayPlayer, replaySessionKey, envelope.Sequence, envelope.SentAt)
+            ValidateDisplayOrder(replayPlayer, replaySessionKey, envelope.Sequence, envelope.SentAt, legacyRotation)
         if not displayOrderValid then
             if debugEnabled then
                 Trace(self, "rx-drop", "type=DISPLAY id=%s reason=%s", envelope.MessageId, tostring(displayOrderError))
@@ -6440,9 +7202,6 @@ function AngryEra:ReceiveProtocolMessage(prefix, data, channel, sender)
         return false, "duplicate"
     end
 
-    if versionQueryFromAuthority then
-        ObserveDisplayAuthoritySignal(auth)
-    end
     local traceActivePage = debugEnabled and IsActivePageMessage(envelope.Type)
     local dispatchStarted = traceActivePage and PreciseNowMilliseconds() or 0
     local correlatedRetiredLeaderRecovery = bindDisplayAuthority
@@ -6456,13 +7215,60 @@ function AngryEra:ReceiveProtocolMessage(prefix, data, channel, sender)
     -- page-revision-divergence for the rest of the session.
     local authorityBootstrap = bindDisplayAuthority
         or (correlationRecord and correlationRecord.AuthorityBootstrap == true)
+        or legacy:BootstrapMatches(auth, envelope)
         or (
             (correlationKind == "display-request" or correlationKind == "page-request")
             and (envelope.Type == "DISPLAY" or envelope.Type == "PAGE_UPSERT")
             and DisplayAuthorityMatches(auth)
         )
+    local legacyRotationBoundary = legacyRotation and transportOrdinal or nil
+    local leaderLegacyExitBoundary = leaderLegacyExitCandidate and transportOrdinal or nil
+    if legacyRotation or leaderLegacyExitCandidate and envelope.Type == "DISPLAY" then
+        legacy.PendingAuthority = auth
+    end
+    if envelope.Type == "DISPLAY" then
+        legacy.PendingDisplayProvenance =
+            legacy:BuildDisplayProvenance(self, auth, envelope.Payload.LegacyAuthority == true)
+    end
     local accepted, result, warning =
         self:DispatchProtocolMessage(auth, channel, envelope, correlationKind, authorityBootstrap)
+    legacy.PendingAuthority = nil
+    if envelope.Type == "DISPLAY" then
+        if accepted then
+            legacy.DisplayProvenance = legacy.PendingDisplayProvenance
+        end
+        legacy.PendingDisplayProvenance = nil
+    end
+    local leaderLegacyExit = false
+    if accepted and leaderAddonCandidate then
+        local committed
+        committed, leaderLegacyExit =
+            legacy:CommitLeaderAddon(self, auth, envelope.Type, leaderAddonCandidate, leaderLegacyExitBoundary)
+        if not committed then
+            leaderLegacyExit = false
+        end
+    end
+    if accepted and leaderLegacyExit and envelope.Type == "VERSION_QUERY" then
+        RefreshDisplayAuthorityFromVersionQuery(self, auth)
+    end
+    if accepted and versionQueryFromLeader then
+        local observed, observeError = delegation:ObserveLeaderSession(self, auth)
+        if not observed then
+            return false, observeError
+        end
+    end
+    if accepted and versionQueryFromAuthority then
+        ObserveDisplayAuthoritySignal(auth)
+    end
+    if accepted and legacyRotation then
+        local committed, commitError =
+            legacy:CommitDisplayAuthority(self, auth, envelope.Payload, true, legacyRotationBoundary)
+        if not committed then
+            return false, commitError
+        end
+    elseif accepted and envelope.Type == "DISPLAY" then
+        legacy:RecordDisplayProvenance(self, auth, envelope.Payload.LegacyAuthority == true)
+    end
     if accepted and correlatedControlRecovery then
         delegation:ReactivateLeader(auth)
     end
@@ -6470,6 +7276,9 @@ function AngryEra:ReceiveProtocolMessage(prefix, data, channel, sender)
         delegation:CommitLeaderOrder(auth, envelope)
     end
     if accepted and bindDisplayAuthority then
+        if leaderLegacyExit then
+            ReactivateDisplayAuthority(auth)
+        end
         if correlatedRetiredLeaderRecovery then
             ReactivateDisplayAuthority(auth)
             delegation:ReactivateLeader(auth)
@@ -6485,6 +7294,18 @@ function AngryEra:ReceiveProtocolMessage(prefix, data, channel, sender)
         local bindingAuth = CopyMap(auth)
         bindingAuth.MinimumSequenceExclusive = envelope.Sequence
         BindDisplayAuthority(bindingAuth)
+    end
+    if accepted and correlationKind == "legacy-display-request" then
+        legacy:RememberAcceptedResponse(correlationRecord, auth, envelope)
+    end
+    if
+        accepted
+        and envelope.Type == "PAGE_UPSERT"
+        and boundDisplayAuthority
+        and boundDisplayAuthority.LegacyAuthority == true
+        and legacy:BootstrapMatches(auth, envelope)
+    then
+        boundDisplayAuthority.LegacyBootstrapReference = nil
     end
     if
         accepted

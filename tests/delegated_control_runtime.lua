@@ -766,16 +766,30 @@ local leaderL2Query = BuildRemoteEnvelope(LEADER_INSTALLATION_A, "outgoing-leade
 })
 accepted, result = AngryEra:ReceiveProtocolMessage(protocol.PREFIX, leaderL2Query, "RAID", "Roselea-Realm")
 AssertFailure(accepted, result, "throttled", "replacement leader query inside reply throttle")
+local retainedOutgoing = AngryEra:GetPendingOutgoingDelegatedControlRequest(requestId)
+assert(
+    retainedOutgoing
+        and retainedOutgoing.SenderInstallationId == LEADER_INSTALLATION_A
+        and retainedOutgoing.SenderSessionId == "outgoing-leader-l1",
+    "a semantically rejected replacement query must retain the old pending request"
+)
+assert(#completedRequests == 0, "a rejected replacement query must not notify UI completion")
+currentTime = currentTime + 3
+local acceptedLeaderL2Query = BuildRemoteEnvelope(LEADER_INSTALLATION_A, "outgoing-leader-l2", "VERSION_QUERY", {}, {
+    Sequence = 2,
+})
+accepted, result = AngryEra:ReceiveProtocolMessage(protocol.PREFIX, acceptedLeaderL2Query, "RAID", "Roselea-Realm")
+assert(accepted, result)
 assert(
     AngryEra:GetPendingOutgoingDelegatedControlRequest(requestId) == nil,
-    "replacement leader process should immediately retire the old pending request"
+    "an accepted replacement leader process should retire the old pending request"
 )
 assert(
     #completedRequests == 1
         and completedRequests[1].RequestId == requestId
         and completedRequests[1].Status == "stale"
         and completedRequests[1].Reason == "leader-session-changed",
-    "leader-session replacement should notify UI completion exactly once"
+    "accepted leader-session replacement should notify UI completion exactly once"
 )
 requested, requestId = AngryEra:RequestDelegatedRaidControl()
 assert(requested, requestId)

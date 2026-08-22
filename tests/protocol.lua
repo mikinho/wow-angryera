@@ -373,6 +373,8 @@ AssertEqual(protocol.ACTIVE_PAGE_CHANGES_CAPABILITY, "activePageChanges", "activ
 AssertEqual(protocol.ACTIVE_PAGE_CHANGES_CAPABILITY_VERSION, 1, "active-page change capability version")
 AssertEqual(protocol.DELEGATED_CONTROL_CAPABILITY, "delegatedControl", "delegated-control capability name")
 AssertEqual(protocol.DELEGATED_CONTROL_CAPABILITY_VERSION, 1, "delegated-control capability version")
+AssertEqual(protocol.LEGACY_AUTHORITY_CAPABILITY, "legacyAuthority", "legacy-authority capability name")
+AssertEqual(protocol.LEGACY_AUTHORITY_CAPABILITY_VERSION, 1, "legacy-authority capability version")
 AssertEqual(protocol.WIRE_LIMITS.EncodedBytes, 256 * 1024, "encoded byte limit")
 AssertEqual(protocol.WIRE_LIMITS.CompressedBytes, 256 * 1024, "compressed byte limit")
 AssertEqual(protocol.WIRE_LIMITS.SerializedBytes, 1024 * 1024, "serialized byte limit")
@@ -575,6 +577,7 @@ payloadValid, payloadError = protocol.ValidatePayload("VERSION", versionPayload)
 Assert(payloadValid and payloadError == nil, "unknown version fields remain forward-compatible")
 
 Assert(protocol.MESSAGE_TYPES.DISPLAY_REQUEST, "display request message type is registered")
+Assert(protocol.MESSAGE_TYPES.LEGACY_DISPLAY_REQUEST, "legacy display request message type is registered")
 Assert(protocol.MESSAGE_TYPES.DISPLAY, "display message type is registered")
 Assert(protocol.MESSAGE_TYPES.PAGE_REQUEST, "page request message type is registered")
 Assert(protocol.MESSAGE_TYPES.PAGE_UPSERT, "page upsert message type is registered")
@@ -664,9 +667,28 @@ payloadValid, payloadError = protocol.ValidatePayload("DISPLAY_REQUEST", {})
 Assert(payloadValid and payloadError == nil, "empty display request payload")
 payloadValid, payloadError = protocol.ValidatePayload("DISPLAY_REQUEST", { unexpected = true })
 AssertError(payloadValid, payloadError, "display-request-payload-not-empty", "non-empty display request payload")
+payloadValid, payloadError = protocol.ValidatePayload("LEGACY_DISPLAY_REQUEST", {})
+Assert(payloadValid and payloadError == nil, "empty legacy display request payload")
+payloadValid, payloadError = protocol.ValidatePayload("LEGACY_DISPLAY_REQUEST", { unexpected = true })
+AssertError(
+    payloadValid,
+    payloadError,
+    "legacy-display-request-payload-not-empty",
+    "non-empty legacy display request payload"
+)
 
 payloadValid, payloadError = protocol.ValidatePayload("DISPLAY", { Displayed = false })
 Assert(payloadValid and payloadError == nil, "explicit clear display payload")
+payloadValid, payloadError = protocol.ValidatePayload("DISPLAY", {
+    Displayed = false,
+    LegacyAuthority = true,
+})
+Assert(payloadValid and payloadError == nil, "legacy clear display payload")
+payloadValid, payloadError = protocol.ValidatePayload("DISPLAY", {
+    Displayed = false,
+    LegacyAuthority = "yes",
+})
+AssertError(payloadValid, payloadError, "invalid-legacy-authority", "non-boolean legacy authority flag")
 payloadValid, payloadError = protocol.ValidatePayload("DISPLAY", {
     Displayed = false,
     SyncId = activePageSyncId,
@@ -2117,6 +2139,7 @@ local compactCodec = MakeCompactCodec()
 local compactSession = assert(protocol.NewSession(installationId, "compact-display"))
 local compactDisplayEnvelope = assert(protocol.BuildEnvelope(compactSession, "DISPLAY", {
     Displayed = true,
+    LegacyAuthority = true,
     PageFollows = true,
     SyncId = activePageSyncId,
     Revision = 4,
@@ -2130,7 +2153,7 @@ local compactEncoded, compactEncodeError = protocol.EncodeCompactDisplayEnvelope
 Assert(compactEncoded ~= nil and compactEncodeError == nil, "valid compact display encodes")
 local compactRaw = UnpackCompactForTest(compactEncoded)
 AssertEqual(compactRaw:byte(1), protocol.COMPACT_DISPLAY_FORMAT, "compact display format byte")
-AssertEqual(compactRaw:byte(2), 7, "compact display combines displayed, reply, and page-follows flags")
+AssertEqual(compactRaw:byte(2), 23, "compact display combines displayed, reply, page, and legacy flags")
 for index = 1, #compactEncoded do
     local byte = compactEncoded:byte(index)
     Assert(byte >= 2 and byte <= 129, "compact display uses safe packed byte " .. tostring(index))
@@ -2152,6 +2175,7 @@ AssertEqual(compactDecoded.Sequence, compactDisplayEnvelope.Sequence, "compact d
 AssertEqual(compactDecoded.SentAt, compactDisplayEnvelope.SentAt, "compact display timestamp")
 AssertEqual(compactDecoded.Payload.Displayed, true, "compact display selected state")
 AssertEqual(compactDecoded.Payload.PageFollows, true, "compact display page-follows hint")
+AssertEqual(compactDecoded.Payload.LegacyAuthority, true, "compact display legacy-authority flag")
 AssertEqual(compactDecoded.Payload.SyncId, compactDisplayEnvelope.Payload.SyncId, "compact display sync identity")
 AssertEqual(compactDecoded.Payload.RevisionId, compactDisplayEnvelope.Payload.RevisionId, "compact display revision")
 AssertEqual(
@@ -2349,7 +2373,7 @@ compactValue, compactError =
     protocol.DecodeCompactDisplayEnvelope(PackCompactForTest(ReplaceByte(compactRaw, 1, 1)), compactCodec)
 AssertError(compactValue, compactError, "unsupported-compact-display-format", "compact display format mismatch")
 compactValue, compactError =
-    protocol.DecodeCompactDisplayEnvelope(PackCompactForTest(ReplaceByte(compactRaw, 2, 16)), compactCodec)
+    protocol.DecodeCompactDisplayEnvelope(PackCompactForTest(ReplaceByte(compactRaw, 2, 32)), compactCodec)
 AssertError(compactValue, compactError, "invalid-compact-display-flags", "compact display unknown flag")
 compactValue, compactError =
     protocol.DecodeCompactDisplayEnvelope(PackCompactForTest(ReplaceByte(clearDisplayRaw, 2, 4)), compactCodec)

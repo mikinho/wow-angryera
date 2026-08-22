@@ -695,7 +695,11 @@ local function DecodeSent(index)
             )
             if
                 controlEnvelope
-                and (controlEnvelope.Type == "DISPLAY_REQUEST" or controlEnvelope.Type == "VERSION_QUERY")
+                and (
+                    controlEnvelope.Type == "DISPLAY_REQUEST"
+                    or controlEnvelope.Type == "LEGACY_DISPLAY_REQUEST"
+                    or controlEnvelope.Type == "VERSION_QUERY"
+                )
             then
                 envelope = controlEnvelope
                 decodeError = nil
@@ -4844,5 +4848,618 @@ function AngryEra:RunAuthorityTenureTests()
 end
 
 AngryEra:RunAuthorityTenureTests()
+
+function AngryEra:RunLegacyAuthorityTests()
+    local receiveMode = "standard"
+    local raidLeader = "Viewer-Realm"
+    local acceptActiveDisplay = self.AcceptActiveDisplay
+    local permissionsUpdated = self.PermissionsUpdated
+    local updateRaidControllerControls = self.UpdateRaidControllerControls
+    local displayProvenanceObserved = {}
+    local authorityModePermissionRefreshes = 0
+    local authorityModeControlRefreshes = 0
+    local rejectNextDisplay = false
+    self.AcceptActiveDisplay = function(addon, auth, payload)
+        displayProvenanceObserved[#displayProvenanceObserved + 1] = addon:GetProtocolDisplayProvenance()
+        if rejectNextDisplay then
+            rejectNextDisplay = false
+            return false, "test-display-rejected"
+        end
+        return acceptActiveDisplay(addon, auth, payload)
+    end
+    self.PermissionsUpdated = function()
+        authorityModePermissionRefreshes = authorityModePermissionRefreshes + 1
+    end
+    self.UpdateRaidControllerControls = function()
+        authorityModeControlRefreshes = authorityModeControlRefreshes + 1
+    end
+    self.GetConfig = function(_, key)
+        assert(key == "receiveMode", "legacy runtime should only query receiveMode")
+        return receiveMode
+    end
+    self.GetRaidLeader = function()
+        return raidLeader
+    end
+    local function FindSent(messageType)
+        for index = 1, #sentMessages do
+            local transport, envelope = DecodeSent(index)
+            if envelope.Type == messageType then
+                return transport, envelope
+            end
+        end
+    end
+    local function AssertLegacyFallbackRetained(sessionId, message)
+        local retainedStatus = self:GetProtocolLeaderAddonStatus()
+        local retainedAuthority = self:GetProtocolDisplayAuthority()
+        assert(
+            retainedStatus.Status == "missing"
+                and self:IsProtocolLegacyAuthorityEnabled()
+                and retainedAuthority
+                and retainedAuthority.LegacyAuthority == true
+                and retainedAuthority.Sender == "Alpha-Realm"
+                and retainedAuthority.SenderSessionId == sessionId,
+            message
+        )
+    end
+
+    currentTime = currentTime + 1000
+    preciseTime = preciseTime + 0.25
+    currentPlayer = "Alpha-Realm"
+    members["viewer-realm"] = "leader"
+    members["alpha-realm"] = "assistant"
+    members["beta-realm"] = "assistant"
+    members["gamma-realm"] = "assistant"
+    localDisplayAuthority = true
+    grouped = true
+    raid = true
+
+    assert(self:StartProtocolSession("legacy-local"))
+    local status = self:GetProtocolLeaderAddonStatus()
+    assert(status.Status == "unknown" and status.Leader == raidLeader, "remote leader should start unknown")
+    assert(not self:IsProtocolDisplayedSnapshotCanonical(), "session reset should fail closed on display provenance")
+    local marked, markStatus = self:MarkProtocolLeaderAddonUnavailable(raidLeader)
+    assert(marked and markStatus == "missing" and self:IsProtocolLegacyAuthorityEnabled(), "fallback should enable")
+    assert(
+        not self:MarkProtocolLeaderAddonUnavailable("Wrong-Realm"),
+        "a stale watchdog target must not change leader evidence"
+    )
+
+    sentMessages = {}
+    local sentLegacy, localLegacyId = self:SendProtocolDisplay({ Displayed = false }, {
+        LegacyAuthority = true,
+    })
+    assert(sentLegacy, localLegacyId)
+    local _, localLegacyEnvelope = DecodeSent()
+    assert(localLegacyEnvelope.Payload.LegacyAuthority == true, "legacy takeover must set the compact flag")
+    local authority = self:GetProtocolDisplayAuthority()
+    local provenance = self:GetProtocolDisplayProvenance()
+    assert(
+        authority
+            and authority.LegacyAuthority == true
+            and authority.Sender == "Alpha-Realm"
+            and authority.SenderSessionId == "legacy-local",
+        "successful local transport should bind its exact legacy session"
+    )
+    assert(
+        provenance.Status == "legacy"
+            and provenance.Canonical == false
+            and provenance.Sender == "Alpha-Realm"
+            and not self:IsProtocolDisplayedSnapshotCanonical(),
+        "assistant legacy display should remain unsafe for protected automation"
+    )
+    local localObserved, localSelectionProvenance = self:ObserveProtocolLocalDisplaySelection({
+        LegacyAuthority = true,
+    })
+    assert(
+        localObserved and not localSelectionProvenance.Canonical,
+        "assistant local selection should become unsafe before debounced transport"
+    )
+
+    local tieSentAt = localLegacyEnvelope.SentAt + 100
+    local betaDisplay = BuildRemoteEnvelope("legacy-beta", "DISPLAY", {
+        Displayed = false,
+        LegacyAuthority = true,
+    }, {
+        InstallationId = "ae3i:9:10:11:12",
+        SentAt = tieSentAt,
+    })
+    accepted, result = self:ReceiveProtocolMessage(protocol.DISPLAY_PREFIX, betaDisplay, "RAID", "Beta-Realm")
+    assert(accepted, result)
+    local dispatchProvenance = displayProvenanceObserved[#displayProvenanceObserved]
+    assert(
+        dispatchProvenance and dispatchProvenance.Sender == "Beta-Realm" and dispatchProvenance.Canonical == false,
+        "assistant legacy provenance should be visible inside display application"
+    )
+    local gammaDisplay = BuildRemoteEnvelope("legacy-gamma", "DISPLAY", {
+        Displayed = false,
+        LegacyAuthority = true,
+    }, {
+        InstallationId = "ae3i:13:14:15:16",
+        SentAt = tieSentAt,
+    })
+    accepted, result = self:ReceiveProtocolMessage(protocol.DISPLAY_PREFIX, gammaDisplay, "RAID", "Gamma-Realm")
+    assert(accepted, result)
+    authority = self:GetProtocolDisplayAuthority()
+    assert(authority and authority.Sender == "Gamma-Realm", "normalized sender should break simultaneous ties")
+
+    local losingBeta = BuildRemoteEnvelope("legacy-beta", "DISPLAY", {
+        Displayed = false,
+        LegacyAuthority = true,
+    }, {
+        InstallationId = "ae3i:9:10:11:12",
+        SentAt = tieSentAt,
+        Sequence = 2,
+    })
+    accepted, result = self:ReceiveProtocolMessage(protocol.DISPLAY_PREFIX, losingBeta, "RAID", "Beta-Realm")
+    AssertError(accepted, result, "stale-legacy-display", "lower deterministic tie")
+    local returningBeta = BuildRemoteEnvelope("legacy-beta", "DISPLAY", {
+        Displayed = false,
+        LegacyAuthority = true,
+    }, {
+        InstallationId = "ae3i:9:10:11:12",
+        SentAt = tieSentAt + 1,
+        Sequence = 3,
+    })
+    accepted, result = self:ReceiveProtocolMessage(protocol.DISPLAY_PREFIX, returningBeta, "RAID", "Beta-Realm")
+    assert(accepted, result)
+    authority = self:GetProtocolDisplayAuthority()
+    assert(authority and authority.Sender == "Beta-Realm", "A to B to A rotation should remain possible")
+
+    local samePlayerSessionTie = BuildRemoteEnvelope("legacy-beta-tie", "DISPLAY", {
+        Displayed = false,
+        LegacyAuthority = true,
+    }, {
+        InstallationId = "ae3i:9:10:11:12",
+        SentAt = tieSentAt + 1,
+    })
+    accepted, result = self:ReceiveProtocolMessage(protocol.DISPLAY_PREFIX, samePlayerSessionTie, "RAID", "Beta-Realm")
+    assert(accepted, result)
+    authority = self:GetProtocolDisplayAuthority()
+    assert(
+        authority and authority.Sender == "Beta-Realm" and authority.SenderSessionId == "legacy-beta-tie",
+        "global tuple ordering should allow same-player session ties"
+    )
+
+    local provenanceBeforeRejectedDisplay = self:GetProtocolDisplayProvenance()
+    rejectNextDisplay = true
+    local rejectedLegacyDisplay = BuildRemoteEnvelope("legacy-gamma-rejected", "DISPLAY", {
+        Displayed = false,
+        LegacyAuthority = true,
+    }, {
+        InstallationId = "ae3i:113:114:115:116",
+        SentAt = tieSentAt + 2,
+    })
+    accepted, result =
+        self:ReceiveProtocolMessage(protocol.DISPLAY_PREFIX, rejectedLegacyDisplay, "RAID", "Gamma-Realm")
+    AssertError(accepted, result, "test-display-rejected", "semantically rejected legacy display")
+    provenance = self:GetProtocolDisplayProvenance()
+    assert(
+        provenance.Sender == provenanceBeforeRejectedDisplay.Sender
+            and provenance.SenderSessionId == provenanceBeforeRejectedDisplay.SenderSessionId,
+        "rejected display provenance should discard its provisional value"
+    )
+
+    local unflaggedAssistant = BuildRemoteEnvelope("legacy-gamma", "DISPLAY", {
+        Displayed = false,
+    }, {
+        InstallationId = "ae3i:13:14:15:16",
+        SentAt = tieSentAt + 3,
+        Sequence = 2,
+    })
+    accepted, result = self:ReceiveProtocolMessage(protocol.DISPLAY_PREFIX, unflaggedAssistant, "RAID", "Gamma-Realm")
+    AssertError(accepted, result, "missing-legacy-authority", "unflagged assistant display")
+
+    local groupBootstrapDisplay = BuildRemoteEnvelope("legacy-beta-bootstrap", "DISPLAY", {
+        Displayed = true,
+        LegacyAuthority = true,
+        PageFollows = true,
+        SyncId = remoteReference.SyncId,
+        Revision = remoteReference.Revision,
+        RevisionId = remoteReference.RevisionId,
+        ContextRevisionId = remoteReference.ContextRevisionId,
+    }, {
+        InstallationId = "ae3i:9:10:11:12",
+        SentAt = tieSentAt + 4,
+    })
+    accepted, result = self:ReceiveProtocolMessage(protocol.DISPLAY_PREFIX, groupBootstrapDisplay, "RAID", "Beta-Realm")
+    assert(accepted, result)
+    local activeCallsBeforeBackgroundPage = #activeCalls
+    local backgroundLegacyPage = BuildRemoteEnvelope("legacy-beta-bootstrap", "PAGE_UPSERT", localUpsert, {
+        InstallationId = "ae3i:9:10:11:12",
+        Sequence = 2,
+    })
+    accepted, result = self:ReceiveProtocolMessage(protocol.PAGE_PREFIX, backgroundLegacyPage, "RAID", "Beta-Realm")
+    AssertError(accepted, result, "legacy-page-not-active", "assistant Legacy background page")
+    assert(
+        #activeCalls == activeCallsBeforeBackgroundPage,
+        "a rejected assistant Legacy background page must not reach semantic mutation"
+    )
+
+    local groupBootstrapPage = BuildRemoteEnvelope("legacy-beta-bootstrap", "PAGE_UPSERT", remoteUpsert, {
+        InstallationId = "ae3i:9:10:11:12",
+        Sequence = 3,
+    })
+    accepted, result = self:ReceiveProtocolMessage(protocol.PAGE_PREFIX, groupBootstrapPage, "RAID", "Beta-Realm")
+    assert(accepted, result)
+    local groupBootstrapCall = LastActiveCallNamed("page-upsert")
+    assert(
+        groupBootstrapCall and groupBootstrapCall.Options and groupBootstrapCall.Options.AuthorityBootstrap == true,
+        "the exact group PageFollows tuple should retain Legacy bootstrap acceptance"
+    )
+
+    sentMessages = {}
+    assert(self:SendProtocolDisplay({ Displayed = false }, { LegacyAuthority = true }))
+    authority = self:GetProtocolDisplayAuthority()
+    assert(authority and authority.Sender == "Alpha-Realm", "local publisher should retake authority after send")
+    sentMessages = {}
+    local requestSent, requestId = self:SendProtocolLegacyDisplayRequest()
+    assert(requestSent, requestId)
+    local repeatedRequest, repeatedRequestId = self:SendProtocolLegacyDisplayRequest()
+    assert(repeatedRequest and repeatedRequestId == requestId, "an unexpired legacy request should be reused")
+    assert(#sentMessages == 1, "legacy recovery should emit one bounded group request")
+    local legacyRequestTransport, legacyRequestEnvelope = DecodeSent()
+    assert(
+        legacyRequestTransport.Channel == "RAID" and legacyRequestEnvelope.Type == "LEGACY_DISPLAY_REQUEST",
+        "legacy recovery should use the current group channel"
+    )
+
+    sentMessages = {}
+    local incomingRequest = BuildRemoteEnvelope("legacy-requester", "LEGACY_DISPLAY_REQUEST", {})
+    accepted, result = self:ReceiveProtocolMessage(protocol.PREFIX, incomingRequest, "RAID", "Beta-Realm")
+    assert(accepted, result)
+    assert(#sentMessages == 1, "legacy recovery response should send DISPLAY only")
+    local responseTransport, responseEnvelope = DecodeSent()
+    assert(
+        responseTransport.Channel == "WHISPER"
+            and responseTransport.Target == "Beta-Realm"
+            and responseEnvelope.Type == "DISPLAY"
+            and responseEnvelope.Payload.LegacyAuthority == true
+            and responseEnvelope.Payload.PageFollows == nil,
+        "legacy recovery should bind before using the normal page-request path"
+    )
+    local repeatedIncoming = BuildRemoteEnvelope("legacy-requester", "LEGACY_DISPLAY_REQUEST", {}, {
+        Sequence = 2,
+    })
+    accepted, result = self:ReceiveProtocolMessage(protocol.PREFIX, repeatedIncoming, "RAID", "Beta-Realm")
+    AssertError(accepted, result, "throttled", "legacy request response amplification")
+    assert(#sentMessages == 1, "throttled legacy requests must not send more traffic")
+
+    sentMessages = {}
+    local recoveryDisplay = BuildRemoteEnvelope("legacy-beta-recovery", "DISPLAY", {
+        Displayed = true,
+        LegacyAuthority = true,
+        SyncId = remoteReference.SyncId,
+        Revision = remoteReference.Revision,
+        RevisionId = remoteReference.RevisionId,
+        ContextRevisionId = remoteReference.ContextRevisionId,
+    }, {
+        InstallationId = "ae3i:9:10:11:12",
+        ReplyTo = requestId,
+        SentAt = localLegacyEnvelope.SentAt + 1000,
+    })
+    accepted, result = self:ReceiveProtocolMessage(protocol.DISPLAY_PREFIX, recoveryDisplay, "WHISPER", "Beta-Realm")
+    assert(accepted, result)
+    authority = self:GetProtocolDisplayAuthority()
+    assert(authority and authority.Sender == "Beta-Realm", "late-join response should rotate the exact publisher")
+    local recoveryPageRequestTransport, recoveryPageRequest = FindSent("PAGE_REQUEST")
+    assert(
+        recoveryPageRequestTransport
+            and recoveryPageRequestTransport.Target == "Beta-Realm"
+            and recoveryPageRequest.ReplyTo ~= nil,
+        "a late-join cache miss should request the page after accepting the legacy display"
+    )
+    local correlatedRecoveryPage = BuildRemoteEnvelope("legacy-beta-recovery", "PAGE_UPSERT", remoteUpsert, {
+        InstallationId = "ae3i:9:10:11:12",
+        ReplyTo = recoveryPageRequest.MessageId,
+        Sequence = 2,
+    })
+    accepted, result =
+        self:ReceiveProtocolMessage(protocol.PAGE_PREFIX, correlatedRecoveryPage, "WHISPER", "Beta-Realm")
+    assert(accepted, result)
+    local correlatedRecoveryCall = LastActiveCallNamed("page-upsert")
+    assert(
+        correlatedRecoveryCall
+            and correlatedRecoveryCall.Options
+            and correlatedRecoveryCall.Options.CorrelatedReply == true
+            and correlatedRecoveryCall.Options.AuthorityBootstrap == true,
+        "the exact correlated PAGE_REQUEST recovery should remain accepted"
+    )
+
+    for responderIndex = 2, 64 do
+        local boundedResponse = BuildRemoteEnvelope("legacy-cap-" .. responderIndex, "DISPLAY", {
+            Displayed = false,
+            LegacyAuthority = true,
+        }, {
+            InstallationId = string.format(
+                "ae3i:%d:%d:%d:%d",
+                200 + responderIndex,
+                300 + responderIndex,
+                400 + responderIndex,
+                500 + responderIndex
+            ),
+            ReplyTo = requestId,
+            SentAt = localLegacyEnvelope.SentAt + 1000 + responderIndex,
+        })
+        accepted, result =
+            self:ReceiveProtocolMessage(protocol.DISPLAY_PREFIX, boundedResponse, "WHISPER", "Beta-Realm")
+        assert(accepted, result)
+    end
+    local overCapacityResponse = BuildRemoteEnvelope("legacy-cap-65", "DISPLAY", {
+        Displayed = false,
+        LegacyAuthority = true,
+    }, {
+        InstallationId = "ae3i:265:365:465:565",
+        ReplyTo = requestId,
+        SentAt = localLegacyEnvelope.SentAt + 1065,
+    })
+    accepted, result =
+        self:ReceiveProtocolMessage(protocol.DISPLAY_PREFIX, overCapacityResponse, "WHISPER", "Beta-Realm")
+    AssertError(accepted, result, "uncorrelated-reply", "legacy responder capacity")
+
+    assert(self:StartProtocolSession("legacy-rejected-leader-display"))
+    localDisplayAuthority = false
+    sentMessages = {}
+    local baselineLeaderRequestSent, baselineLeaderRequestId = self:SendProtocolDisplayRequest(raidLeader)
+    assert(baselineLeaderRequestSent, baselineLeaderRequestId)
+    local baselineLeaderDisplay, baselineLeaderEnvelope = BuildRemoteEnvelope("leader-rejected-display", "DISPLAY", {
+        Displayed = false,
+    }, {
+        ReplyTo = baselineLeaderRequestId,
+    })
+    accepted, result =
+        self:ReceiveProtocolMessage(protocol.DISPLAY_PREFIX, baselineLeaderDisplay, "WHISPER", raidLeader)
+    assert(accepted, result)
+    local baselineGroupLeaderDisplay, baselineGroupLeaderEnvelope = BuildRemoteEnvelope(
+        "leader-rejected-display",
+        "DISPLAY",
+        {
+            Displayed = false,
+        },
+        {
+            Sequence = 2,
+            SentAt = baselineLeaderEnvelope.SentAt + 1,
+        }
+    )
+    accepted, result =
+        self:ReceiveProtocolMessage(protocol.DISPLAY_PREFIX, baselineGroupLeaderDisplay, "RAID", raidLeader)
+    assert(accepted, result)
+    local permissionRefreshesBeforeFallback = authorityModePermissionRefreshes
+    local controlRefreshesBeforeFallback = authorityModeControlRefreshes
+    assert(self:MarkProtocolLeaderAddonUnavailable(raidLeader))
+    assert(
+        authorityModePermissionRefreshes == permissionRefreshesBeforeFallback + 1
+            and authorityModeControlRefreshes == controlRefreshesBeforeFallback + 1,
+        "entering automatic Legacy should refresh authority-mode controls once"
+    )
+    localDisplayAuthority = true
+    assert(self:SendProtocolDisplay({ Displayed = false }, { LegacyAuthority = true }))
+    localDisplayAuthority = false
+    accepted, result =
+        self:ReceiveProtocolMessage(protocol.DISPLAY_PREFIX, baselineGroupLeaderDisplay, "RAID", raidLeader)
+    AssertError(accepted, result, "duplicate", "duplicate leader display after fallback")
+    AssertLegacyFallbackRetained(
+        "legacy-rejected-leader-display",
+        "a duplicate leader DISPLAY must not exit automatic Legacy"
+    )
+
+    local staleLeaderDisplay = BuildRemoteEnvelope("leader-rejected-display", "DISPLAY", {
+        Displayed = false,
+    }, {
+        Sequence = 3,
+        SentAt = baselineGroupLeaderEnvelope.SentAt,
+    })
+    accepted, result = self:ReceiveProtocolMessage(protocol.DISPLAY_PREFIX, staleLeaderDisplay, "RAID", raidLeader)
+    AssertError(accepted, result, "stale-display-timestamp", "stale leader display after fallback")
+    AssertLegacyFallbackRetained(
+        "legacy-rejected-leader-display",
+        "a stale leader DISPLAY must not exit automatic Legacy"
+    )
+
+    rejectNextDisplay = true
+    local rejectedLeaderDisplay = BuildRemoteEnvelope("leader-rejected-display", "DISPLAY", {
+        Displayed = false,
+    }, {
+        Sequence = 4,
+        SentAt = baselineGroupLeaderEnvelope.SentAt + 1,
+    })
+    accepted, result = self:ReceiveProtocolMessage(protocol.DISPLAY_PREFIX, rejectedLeaderDisplay, "RAID", raidLeader)
+    AssertError(accepted, result, "test-display-rejected", "semantically rejected leader display after fallback")
+    AssertLegacyFallbackRetained(
+        "legacy-rejected-leader-display",
+        "a semantically rejected leader DISPLAY must not exit automatic Legacy"
+    )
+
+    currentTime = currentTime + 100
+    assert(self:StartProtocolSession("legacy-rejected-leader-query"))
+    local baselineLeaderQuery = BuildRemoteEnvelope("leader-rejected-query", "VERSION_QUERY", {})
+    accepted, result = self:ReceiveProtocolMessage(protocol.PREFIX, baselineLeaderQuery, "RAID", raidLeader)
+    assert(accepted, result)
+    assert(self:MarkProtocolLeaderAddonUnavailable(raidLeader))
+    localDisplayAuthority = true
+    assert(self:SendProtocolDisplay({ Displayed = false }, { LegacyAuthority = true }))
+    localDisplayAuthority = false
+    accepted, result = self:ReceiveProtocolMessage(protocol.PREFIX, baselineLeaderQuery, "RAID", raidLeader)
+    AssertError(accepted, result, "duplicate", "duplicate leader query after fallback")
+    AssertLegacyFallbackRetained(
+        "legacy-rejected-leader-query",
+        "a duplicate leader VERSION_QUERY must not exit automatic Legacy"
+    )
+
+    local staleLeaderQuery = BuildRemoteEnvelope("leader-rejected-query", "VERSION_QUERY", {}, {
+        Sequence = 2,
+        SentAt = (currentTime - 1000) * 1000,
+    })
+    accepted, result = self:ReceiveProtocolMessage(protocol.PREFIX, staleLeaderQuery, "RAID", raidLeader)
+    AssertError(accepted, result, "invalid-display-timestamp", "stale leader query after fallback")
+    AssertLegacyFallbackRetained(
+        "legacy-rejected-leader-query",
+        "a stale leader VERSION_QUERY must not exit automatic Legacy"
+    )
+
+    local throttledLeaderQuery = BuildRemoteEnvelope("leader-rejected-query", "VERSION_QUERY", {}, {
+        Sequence = 3,
+    })
+    accepted, result = self:ReceiveProtocolMessage(protocol.PREFIX, throttledLeaderQuery, "RAID", raidLeader)
+    AssertError(accepted, result, "throttled", "semantically rejected leader query after fallback")
+    AssertLegacyFallbackRetained(
+        "legacy-rejected-leader-query",
+        "a semantically rejected leader VERSION_QUERY must not exit automatic Legacy"
+    )
+
+    receiveMode = "standard"
+    assert(self:StartProtocolSession("legacy-late-leader"))
+    sentMessages = {}
+    local leaderRequestSent, leaderRequestId = self:SendProtocolDisplayRequest(raidLeader)
+    assert(leaderRequestSent, leaderRequestId)
+    assert(self:MarkProtocolLeaderAddonUnavailable(raidLeader))
+    local lateLeaderDisplay = BuildRemoteEnvelope("leader-late", "DISPLAY", {
+        Displayed = false,
+    }, {
+        ReplyTo = leaderRequestId,
+    })
+    local permissionRefreshesBeforeExit = authorityModePermissionRefreshes
+    local controlRefreshesBeforeExit = authorityModeControlRefreshes
+    accepted, result = self:ReceiveProtocolMessage(protocol.DISPLAY_PREFIX, lateLeaderDisplay, "WHISPER", raidLeader)
+    assert(accepted, result)
+    status = self:GetProtocolLeaderAddonStatus()
+    authority = self:GetProtocolDisplayAuthority()
+    assert(
+        status.Status == "present"
+            and not self:IsProtocolLegacyAuthorityEnabled()
+            and authority
+            and authority.Sender == raidLeader
+            and authority.LegacyAuthority ~= true,
+        "a racing leader reply should survive the fallback boundary and restore canonical authority"
+    )
+    assert(
+        authorityModePermissionRefreshes == permissionRefreshesBeforeExit + 1
+            and authorityModeControlRefreshes == controlRefreshesBeforeExit + 1,
+        "accepted leader recovery should refresh authority-mode controls once"
+    )
+    assert(self:IsProtocolDisplayedSnapshotCanonical(), "accepted canonical leader display should restore provenance")
+
+    localDisplayAuthority = true
+    assert(self:StartProtocolSession("legacy-leader-signal"))
+    sentMessages = {}
+    local preFallbackRequestSent, preFallbackRequestId = self:SendProtocolDisplayRequest(raidLeader)
+    assert(preFallbackRequestSent, preFallbackRequestId)
+    assert(self:MarkProtocolLeaderAddonUnavailable(raidLeader))
+    assert(self:SendProtocolDisplay({ Displayed = false }, { LegacyAuthority = true }))
+    localDisplayAuthority = false
+    sentMessages = {}
+    local leaderQuery = BuildRemoteEnvelope("leader-signal", "VERSION_QUERY", {})
+    accepted, result = self:ReceiveProtocolMessage(protocol.PREFIX, leaderQuery, "RAID", raidLeader)
+    assert(accepted, result)
+    status = self:GetProtocolLeaderAddonStatus()
+    assert(status.Status == "present" and not self:IsProtocolLegacyAuthorityEnabled(), "leader signal should exit auto")
+    assert(
+        not self:IsProtocolDisplayedSnapshotCanonical(),
+        "non-DISPLAY leader traffic must not bless the retained assistant snapshot"
+    )
+    local refreshedDisplayRequests = 0
+    local refreshedDisplayRequestId
+    for index = 1, #sentMessages do
+        local _, sentEnvelope = DecodeSent(index)
+        if sentEnvelope.Type == "DISPLAY_REQUEST" then
+            refreshedDisplayRequests = refreshedDisplayRequests + 1
+            refreshedDisplayRequestId = sentEnvelope.MessageId
+        end
+    end
+    assert(
+        refreshedDisplayRequests == 1 and refreshedDisplayRequestId ~= preFallbackRequestId,
+        "a leader VERSION_QUERY should issue one fresh exact-session display request"
+    )
+
+    receiveMode = "standard"
+    assert(self:StartProtocolSession("legacy-forced-transition"))
+    sentMessages = {}
+    local canonicalRequestSent, canonicalRequestId = self:SendProtocolDisplayRequest(raidLeader)
+    assert(canonicalRequestSent, canonicalRequestId)
+    assert(self:MarkProtocolLeaderAddonUnavailable(raidLeader))
+    assert(self:IsProtocolLegacyAuthorityEnabled(), "automatic fallback should be active before forcing Legacy")
+    local cancelDisplayRequestWatchdog = self.CancelDisplayRequestWatchdog
+    local watchdogCancellations = 0
+    self.CancelDisplayRequestWatchdog = function()
+        watchdogCancellations = watchdogCancellations + 1
+        return true
+    end
+    receiveMode = "legacy"
+    local transitioned, transitionResult = self:ProtocolReceiveModeChanged("standard", "legacy")
+    assert(transitioned, transitionResult)
+    assert(watchdogCancellations == 1, "explicit Legacy entry should cancel canonical discovery once")
+    local _, transitionLegacyRequest = FindSent("LEGACY_DISPLAY_REQUEST")
+    assert(transitionLegacyRequest, "explicit Legacy entry should start bounded Legacy discovery")
+    local lateCanonicalDisplay = BuildRemoteEnvelope("leader-forced-transition", "DISPLAY", {
+        Displayed = false,
+    }, {
+        ReplyTo = canonicalRequestId,
+    })
+    accepted, result = self:ReceiveProtocolMessage(protocol.DISPLAY_PREFIX, lateCanonicalDisplay, "WHISPER", raidLeader)
+    AssertError(accepted, result, "uncorrelated-reply", "late canonical reply after explicit Legacy entry")
+    self.CancelDisplayRequestWatchdog = cancelDisplayRequestWatchdog
+
+    receiveMode = "legacy"
+    localDisplayAuthority = true
+    assert(self:StartProtocolSession("legacy-forced"))
+    assert(self:IsProtocolLegacyAuthorityEnabled())
+    assert(self:SendProtocolDisplay({ Displayed = false }, { LegacyAuthority = true }))
+    local _, forcedAssistantDisplay = DecodeSent()
+    assert(not self:IsProtocolDisplayedSnapshotCanonical(), "forced assistant display should suppress automation")
+    sentMessages = {}
+    local forcedLeaderQuery = BuildRemoteEnvelope("leader-forced", "VERSION_QUERY", {})
+    accepted, result = self:ReceiveProtocolMessage(protocol.PREFIX, forcedLeaderQuery, "RAID", raidLeader)
+    assert(accepted, result)
+    authority = self:GetProtocolDisplayAuthority()
+    assert(
+        self:IsProtocolLegacyAuthorityEnabled()
+            and authority
+            and authority.LegacyAuthority == true
+            and authority.Sender == "Alpha-Realm",
+        "actual-leader traffic must not exit forced legacy"
+    )
+    assert(not FindSent("DISPLAY_REQUEST"), "forced legacy must not start canonical recovery")
+    local forcedLeaderDisplay = BuildRemoteEnvelope("leader-forced-display", "DISPLAY", {
+        Displayed = false,
+        LegacyAuthority = true,
+    }, {
+        SentAt = forcedAssistantDisplay.SentAt + 1,
+    })
+    accepted, result = self:ReceiveProtocolMessage(protocol.DISPLAY_PREFIX, forcedLeaderDisplay, "RAID", raidLeader)
+    assert(accepted, result)
+    dispatchProvenance = displayProvenanceObserved[#displayProvenanceObserved]
+    assert(
+        dispatchProvenance and dispatchProvenance.Canonical == true,
+        "actual-leader legacy provenance should be canonical during display application"
+    )
+    provenance = self:GetProtocolDisplayProvenance()
+    assert(
+        provenance.Canonical == true
+            and provenance.LegacyAuthority == true
+            and provenance.SenderRole == "leader"
+            and self:IsProtocolDisplayedSnapshotCanonical(),
+        "actual-leader legacy display should remain safe for protected automation"
+    )
+    local leaderBackgroundPage = BuildRemoteEnvelope("leader-forced-display", "PAGE_UPSERT", localUpsert, {
+        Sequence = 2,
+    })
+    accepted, result = self:ReceiveProtocolMessage(protocol.PAGE_PREFIX, leaderBackgroundPage, "RAID", raidLeader)
+    assert(accepted, result)
+
+    receiveMode = "leaderOnly"
+    assert(self:StartProtocolSession("legacy-strict"))
+    local strictSent = self:SendProtocolDisplay({ Displayed = false }, { LegacyAuthority = true })
+    assert(not strictSent and not self:IsProtocolLegacyAuthorityEnabled(), "strict mode must reject legacy takeover")
+    receiveMode = "legacy"
+    raid = false
+    assert(self:StartProtocolSession("legacy-party"))
+    local partySent = self:SendProtocolDisplay({ Displayed = false }, { LegacyAuthority = true })
+    assert(not partySent and not self:IsProtocolLegacyAuthorityEnabled(), "parties must reject legacy authority")
+    raid = true
+    self.AcceptActiveDisplay = acceptActiveDisplay
+    self.PermissionsUpdated = permissionsUpdated
+    self.UpdateRaidControllerControls = updateRaidControllerControls
+end
+
+AngryEra:RunLegacyAuthorityTests()
 
 print("Protocol runtime tests passed.")

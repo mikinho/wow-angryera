@@ -85,6 +85,7 @@ local MESSAGE_TYPES = {
     CONTROL_REVOKE = true,
     CONTROL_RESULT = true,
     DISPLAY_REQUEST = true,
+    LEGACY_DISPLAY_REQUEST = true,
     DISPLAY = true,
     PAGE_REQUEST = true,
     PAGE_UPSERT = true,
@@ -97,6 +98,8 @@ protocol.ACTIVE_PAGE_CHANGES_CAPABILITY = "activePageChanges"
 protocol.ACTIVE_PAGE_CHANGES_CAPABILITY_VERSION = 1
 protocol.DELEGATED_CONTROL_CAPABILITY = "delegatedControl"
 protocol.DELEGATED_CONTROL_CAPABILITY_VERSION = 1
+protocol.LEGACY_AUTHORITY_CAPABILITY = "legacyAuthority"
+protocol.LEGACY_AUTHORITY_CAPABILITY_VERSION = 1
 
 local CONTROL_RESULT_STATUSES = {
     granted = true,
@@ -123,10 +126,12 @@ local COMPACT_DISPLAY_FLAG_DISPLAYED = 1
 local COMPACT_DISPLAY_FLAG_REPLY_TO = 2
 local COMPACT_DISPLAY_FLAG_PAGE_FOLLOWS = 4
 local COMPACT_DISPLAY_FLAG_ACTIVE_PAGE_CHANGES = 8
+local COMPACT_DISPLAY_FLAG_LEGACY_AUTHORITY = 16
 local COMPACT_DISPLAY_KNOWN_FLAGS = COMPACT_DISPLAY_FLAG_DISPLAYED
     + COMPACT_DISPLAY_FLAG_REPLY_TO
     + COMPACT_DISPLAY_FLAG_PAGE_FOLLOWS
     + COMPACT_DISPLAY_FLAG_ACTIVE_PAGE_CHANGES
+    + COMPACT_DISPLAY_FLAG_LEGACY_AUTHORITY
 local COMPACT_PAGE_FLAG_REPLY_TO = 1
 local COMPACT_PAGE_FLAG_ANCESTOR_CONTEXT_INCLUDED = 2
 local COMPACT_PAGE_KNOWN_FLAGS = COMPACT_PAGE_FLAG_REPLY_TO + COMPACT_PAGE_FLAG_ANCESTOR_CONTEXT_INCLUDED
@@ -341,6 +346,7 @@ local DISPLAY_FIELDS = {
     Displayed = true,
     PageFollows = true,
     ActivePageChanges = true,
+    LegacyAuthority = true,
     SyncId = true,
     Revision = true,
     RevisionId = true,
@@ -563,6 +569,9 @@ local function ValidateDisplayPayload(payload)
     end
     if payload.ActivePageChanges ~= nil and type(payload.ActivePageChanges) ~= "boolean" then
         return false, "invalid-active-page-changes"
+    end
+    if payload.LegacyAuthority ~= nil and type(payload.LegacyAuthority) ~= "boolean" then
+        return false, "invalid-legacy-authority"
     end
 
     if not payload.Displayed then
@@ -828,6 +837,8 @@ function protocol.ValidatePayload(messageType, payload)
         return ValidateControlResultPayload(payload)
     elseif messageType == "DISPLAY_REQUEST" then
         return ValidateEmptyPayload(payload, "display-request")
+    elseif messageType == "LEGACY_DISPLAY_REQUEST" then
+        return ValidateEmptyPayload(payload, "legacy-display-request")
     elseif messageType == "DISPLAY" then
         return ValidateDisplayPayload(payload)
     elseif messageType == "PAGE_REQUEST" then
@@ -1489,6 +1500,9 @@ function protocol.EncodeCompactDisplayEnvelope(envelope, codec)
     if envelope.Payload.ActivePageChanges == true then
         flags = flags + COMPACT_DISPLAY_FLAG_ACTIVE_PAGE_CHANGES
     end
+    if envelope.Payload.LegacyAuthority == true then
+        flags = flags + COMPACT_DISPLAY_FLAG_LEGACY_AUTHORITY
+    end
     local parts = {
         string.char(protocol.COMPACT_DISPLAY_FORMAT),
         string.char(flags),
@@ -1565,6 +1579,7 @@ function protocol.DecodeCompactDisplayEnvelope(encoded, codec)
     local hasReplyTo = math.floor(flags / COMPACT_DISPLAY_FLAG_REPLY_TO) % 2 == 1
     local pageFollows = math.floor(flags / COMPACT_DISPLAY_FLAG_PAGE_FOLLOWS) % 2 == 1
     local activePageChanges = math.floor(flags / COMPACT_DISPLAY_FLAG_ACTIVE_PAGE_CHANGES) % 2 == 1
+    local legacyAuthority = math.floor(flags / COMPACT_DISPLAY_FLAG_LEGACY_AUTHORITY) % 2 == 1
     if pageFollows and not displayed then
         return nil, "invalid-compact-display-flags"
     end
@@ -1615,6 +1630,9 @@ function protocol.DecodeCompactDisplayEnvelope(encoded, codec)
     end
     if activePageChanges then
         payload.ActivePageChanges = true
+    end
+    if legacyAuthority then
+        payload.LegacyAuthority = true
     end
     if cursor ~= #raw + 1 then
         return nil, "compact-display-trailing-data"
