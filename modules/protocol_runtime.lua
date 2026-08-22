@@ -3354,6 +3354,57 @@ local function InvalidatePendingDisplayRequestsForAuthority(auth, reference)
     end
 end
 
+local function PendingPageRequestAuthorityMatches(pending, auth)
+    return pending.TargetKey == NormalizePlayerKey(auth.Sender)
+        and pending.SenderInstallationId == auth.SenderInstallationId
+        and pending.SenderSessionId == auth.SenderSessionId
+end
+
+-- A newer accepted DISPLAY makes every exact request for a different tuple
+-- stale. Preserve only a request that still resolves that same display; the
+-- matching PAGE_UPSERT may still be in flight behind the control message.
+local function InvalidatePendingPageRequestsForDisplay(auth, reference)
+    CleanupRecords(pendingPageRequests, Now())
+    for messageId, pending in pairs(pendingPageRequests) do
+        if
+            PendingPageRequestAuthorityMatches(pending, auth)
+            and (reference == nil or not SameReference(pending, reference))
+        then
+            pendingPageRequests[messageId] = nil
+        end
+    end
+end
+
+local function PageRequestSupersededByUpsert(pending, reference)
+    if pending.SyncId ~= reference.SyncId then
+        return false
+    end
+    if pending.Revision ~= reference.Revision then
+        return pending.Revision < reference.Revision
+    end
+    -- The exact tuple is satisfied, and an accepted equal-revision page fork is
+    -- canonical. A different inherited context for unchanged page contents is
+    -- independently cacheable and does not supersede the requested context.
+    return pending.RevisionId ~= reference.RevisionId or pending.ContextRevisionId == reference.ContextRevisionId
+end
+
+-- An accepted page tuple satisfies exact requests and supersedes lower page
+-- revisions or equal-revision forks from the same authority tenure. Preserve a
+-- higher requested revision so an older accepted context cannot cancel its
+-- correlated recovery reply.
+local function InvalidatePendingPageRequestsForUpsert(auth, reference)
+    CleanupRecords(pendingPageRequests, Now())
+    for messageId, pending in pairs(pendingPageRequests) do
+        if
+            PendingPageRequestAuthorityMatches(pending, auth)
+            and reference ~= nil
+            and PageRequestSupersededByUpsert(pending, reference)
+        then
+            pendingPageRequests[messageId] = nil
+        end
+    end
+end
+
 local function NormalizeTimestamp(timestamp)
     if type(timestamp) ~= "string" or timestamp == "" or timestamp == "dev" then
         return nil
@@ -5482,9 +5533,11 @@ function AngryEra:HandleProtocolDisplay(auth, _, envelope)
         end
         return false, result
     end
+    local reference = ReferenceFromPayload("DISPLAY", envelope.Payload)
     if envelope.ReplyTo == nil then
-        InvalidatePendingDisplayRequestsForAuthority(auth, ReferenceFromPayload("DISPLAY", envelope.Payload))
+        InvalidatePendingDisplayRequestsForAuthority(auth, reference)
     end
+    InvalidatePendingPageRequestsForDisplay(auth, reference)
     RememberDisplayCapabilities(auth, envelope.Payload, Now())
     -- An authenticated, authorized DISPLAY resolves discovery even when its
     -- promised exact page still needs the separate page-recovery watchdog.
@@ -5667,6 +5720,7 @@ function AngryEra:HandleProtocolPageUpsert(auth, channel, envelope, correlationK
             pendingPageRequests[envelope.ReplyTo] = nil
         end
     end
+    InvalidatePendingPageRequestsForUpsert(auth, reference)
 
     local displayWarning
     if result.PendingDisplayReady and result.PendingDisplayPayload then

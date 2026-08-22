@@ -3942,6 +3942,222 @@ function AngryEra:RunAuthorityTenureTests()
             "an uncorrelated broadcast must never receive correlated bootstrap privilege"
         )
 
+        -- A PAGE_REQUEST for the currently pending tuple must retain bootstrap
+        -- privilege after the bound leader loses SavedVariables. This is the
+        -- recovery path that allows an older canonical revision to replace the
+        -- follower's newer stored fork without rotating authority again.
+        local crashStoredReference = {
+            SyncId = installationB .. ":page:95",
+            Revision = 2,
+            RevisionId = "fcs32:95959596",
+            ContextRevisionId = "fcs32:96969697",
+        }
+        local crashStoredPage = BuildRemoteEnvelope(
+            "leader-b-bootstrap-floor",
+            "PAGE_UPSERT",
+            PageUpsert(crashStoredReference, installationB, "Beta-Realm"),
+            {
+                InstallationId = installationB,
+                Sequence = 112,
+            }
+        )
+        local crashStoredAccepted, crashStoredResult =
+            self:ReceiveProtocolMessage(protocol.PAGE_PREFIX, crashStoredPage, "RAID", "Beta-Realm")
+        assert(crashStoredAccepted, crashStoredResult)
+
+        local crashCanonicalReference = {
+            SyncId = crashStoredReference.SyncId,
+            Revision = 1,
+            RevisionId = "fcs32:95959595",
+            ContextRevisionId = "fcs32:96969696",
+        }
+        sentMessages = {}
+        local crashDisplay = BuildRemoteEnvelope("leader-b-bootstrap-floor", "DISPLAY", {
+            Displayed = true,
+            SyncId = crashCanonicalReference.SyncId,
+            Revision = crashCanonicalReference.Revision,
+            RevisionId = crashCanonicalReference.RevisionId,
+            ContextRevisionId = crashCanonicalReference.ContextRevisionId,
+            ActivePageChanges = true,
+        }, {
+            InstallationId = installationB,
+            Sequence = 113,
+        })
+        local crashDisplayAccepted, crashDisplayResult =
+            self:ReceiveProtocolMessage(protocol.DISPLAY_PREFIX, crashDisplay, "RAID", "Beta-Realm")
+        assert(
+            crashDisplayAccepted and crashDisplayResult.RequestNeeded and crashDisplayResult.RequestSent,
+            crashDisplayResult
+        )
+        local crashPageRequest = assert(
+            FindSentEnvelope("PAGE_REQUEST"),
+            "a regressed bound-authority display should request its exact canonical tuple"
+        )
+        local crashReply = BuildRemoteEnvelope(
+            "leader-b-bootstrap-floor",
+            "PAGE_UPSERT",
+            PageUpsert(crashCanonicalReference, installationB, "Beta-Realm"),
+            {
+                InstallationId = installationB,
+                ReplyTo = crashPageRequest.MessageId,
+                Sequence = 114,
+            }
+        )
+        local crashReplyAccepted, crashReplyResult =
+            self:ReceiveProtocolMessage(protocol.PAGE_PREFIX, crashReply, "WHISPER", "Beta-Realm")
+        assert(crashReplyAccepted and crashReplyResult.CompletedDisplay, crashReplyResult)
+        local crashReplyCall = LastActiveCallNamed("page-upsert")
+        assert(
+            crashReplyCall.Name == "page-upsert"
+                and crashReplyCall.Options ~= nil
+                and crashReplyCall.Options.AuthorityBootstrap == true
+                and knownActivePages[crashCanonicalReference.SyncId].Revision == 1,
+            "the current exact page request must preserve bound-authority crash recovery"
+        )
+
+        -- A later accepted tuple for the same SyncId supersedes an outstanding
+        -- exact request. Its delayed reply must lose correlation before it can
+        -- receive bootstrap privilege and roll storage back.
+        local staleReference = {
+            SyncId = installationB .. ":page:94",
+            Revision = 1,
+            RevisionId = "fcs32:94949494",
+            ContextRevisionId = "fcs32:93939393",
+        }
+        sentMessages = {}
+        local staleDisplay = BuildRemoteEnvelope("leader-b-bootstrap-floor", "DISPLAY", {
+            Displayed = true,
+            SyncId = staleReference.SyncId,
+            Revision = staleReference.Revision,
+            RevisionId = staleReference.RevisionId,
+            ContextRevisionId = staleReference.ContextRevisionId,
+            ActivePageChanges = true,
+        }, {
+            InstallationId = installationB,
+            Sequence = 115,
+        })
+        local staleDisplayAccepted, staleDisplayResult =
+            self:ReceiveProtocolMessage(protocol.DISPLAY_PREFIX, staleDisplay, "RAID", "Beta-Realm")
+        assert(
+            staleDisplayAccepted and staleDisplayResult.RequestNeeded and staleDisplayResult.RequestSent,
+            staleDisplayResult
+        )
+        local stalePageRequest =
+            assert(FindSentEnvelope("PAGE_REQUEST"), "a missing revision-one tuple should create an exact page request")
+
+        local supersedingReference = {
+            SyncId = staleReference.SyncId,
+            Revision = 2,
+            RevisionId = "fcs32:94949495",
+            ContextRevisionId = "fcs32:93939394",
+        }
+        local supersedingPage = BuildRemoteEnvelope(
+            "leader-b-bootstrap-floor",
+            "PAGE_UPSERT",
+            PageUpsert(supersedingReference, installationB, "Beta-Realm"),
+            {
+                InstallationId = installationB,
+                Sequence = 116,
+            }
+        )
+        local supersedingAccepted, supersedingResult =
+            self:ReceiveProtocolMessage(protocol.PAGE_PREFIX, supersedingPage, "RAID", "Beta-Realm")
+        assert(supersedingAccepted and knownActivePages[supersedingReference.SyncId].Revision == 2, supersedingResult)
+
+        local callsBeforeStaleReply = #activeCalls
+        local staleReply = BuildRemoteEnvelope(
+            "leader-b-bootstrap-floor",
+            "PAGE_UPSERT",
+            PageUpsert(staleReference, installationB, "Beta-Realm"),
+            {
+                InstallationId = installationB,
+                ReplyTo = stalePageRequest.MessageId,
+                Sequence = 117,
+            }
+        )
+        local staleReplyAccepted, staleReplyError =
+            self:ReceiveProtocolMessage(protocol.PAGE_PREFIX, staleReply, "WHISPER", "Beta-Realm")
+        AssertError(
+            staleReplyAccepted,
+            staleReplyError,
+            "uncorrelated-reply",
+            "a delayed reply for a superseded page request"
+        )
+        assert(#activeCalls == callsBeforeStaleReply, "the superseded reply must not reach active-page storage")
+        assert(
+            knownActivePages[supersedingReference.SyncId].Revision == 2,
+            "the superseded reply must not roll accepted storage back or receive bootstrap privilege"
+        )
+
+        -- An accepted older tuple can add a retained context, but it must not
+        -- cancel a correlated request for a higher revision of the same page.
+        local higherReference = {
+            SyncId = installationB .. ":page:93",
+            Revision = 3,
+            RevisionId = "fcs32:93939395",
+            ContextRevisionId = "fcs32:92929294",
+        }
+        sentMessages = {}
+        local higherDisplay = BuildRemoteEnvelope("leader-b-bootstrap-floor", "DISPLAY", {
+            Displayed = true,
+            SyncId = higherReference.SyncId,
+            Revision = higherReference.Revision,
+            RevisionId = higherReference.RevisionId,
+            ContextRevisionId = higherReference.ContextRevisionId,
+            ActivePageChanges = true,
+        }, {
+            InstallationId = installationB,
+            Sequence = 118,
+        })
+        local higherDisplayAccepted, higherDisplayResult =
+            self:ReceiveProtocolMessage(protocol.DISPLAY_PREFIX, higherDisplay, "RAID", "Beta-Realm")
+        assert(
+            higherDisplayAccepted and higherDisplayResult.RequestNeeded and higherDisplayResult.RequestSent,
+            higherDisplayResult
+        )
+        local higherPageRequest =
+            assert(FindSentEnvelope("PAGE_REQUEST"), "a missing higher revision should create an exact page request")
+
+        local olderReference = {
+            SyncId = higherReference.SyncId,
+            Revision = 2,
+            RevisionId = "fcs32:93939394",
+            ContextRevisionId = "fcs32:92929293",
+        }
+        local olderPage = BuildRemoteEnvelope(
+            "leader-b-bootstrap-floor",
+            "PAGE_UPSERT",
+            PageUpsert(olderReference, installationB, "Beta-Realm"),
+            {
+                InstallationId = installationB,
+                Sequence = 119,
+            }
+        )
+        local olderAccepted, olderResult =
+            self:ReceiveProtocolMessage(protocol.PAGE_PREFIX, olderPage, "RAID", "Beta-Realm")
+        assert(olderAccepted and knownActivePages[olderReference.SyncId].Revision == 2, olderResult)
+
+        local higherReply = BuildRemoteEnvelope(
+            "leader-b-bootstrap-floor",
+            "PAGE_UPSERT",
+            PageUpsert(higherReference, installationB, "Beta-Realm"),
+            {
+                InstallationId = installationB,
+                ReplyTo = higherPageRequest.MessageId,
+                Sequence = 120,
+            }
+        )
+        local higherReplyAccepted, higherReplyResult =
+            self:ReceiveProtocolMessage(protocol.PAGE_PREFIX, higherReply, "WHISPER", "Beta-Realm")
+        assert(higherReplyAccepted and higherReplyResult.CompletedDisplay, higherReplyResult)
+        local higherReplyCall = LastActiveCallNamed("page-upsert")
+        assert(
+            higherReplyCall.Options ~= nil
+                and higherReplyCall.Options.AuthorityBootstrap == true
+                and knownActivePages[higherReference.SyncId].Revision == 3,
+            "an older accepted upsert must preserve the pending higher-revision correlation"
+        )
+
         -- Preserve the inverse valid arrival order too: DISPLAY seq 101 may bind
         -- first and wait for its already-sent PAGE seq 100. Exact ReplyTo
         -- correlation lets only that companion cross the established floor.
