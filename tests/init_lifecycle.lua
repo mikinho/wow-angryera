@@ -1,4 +1,5 @@
 local calls = {}
+local testClassic = type(arg) == "table" and arg[1] == "classic"
 if type(rawget(string, "trim")) ~= "function" then
     rawset(string, "trim", function(value)
         return value:match("^%s*(.-)%s*$")
@@ -50,7 +51,7 @@ local AngryEra = {
     Title = "Angry Era",
     Version = "3.0.1",
     core = {
-        isClassic = false,
+        isClassic = testClassic,
     },
     utils = {
         protocol = {
@@ -1432,10 +1433,15 @@ do
 end
 
 do
+    calls = {}
     AngryEra._guildDisplayRefreshTimer = nil
     guildDisplayRefreshes = 0
     local scheduledBefore = #scheduledTimers
     AngryEra:GUILD_ROSTER_UPDATE("GUILD_ROSTER_UPDATE", false)
+    assert(
+        CountCalls("request-guild-roster") == 0,
+        "a Classic roster event with a false request flag must not request another roster update"
+    )
     local refreshTimer = scheduledTimers[#scheduledTimers]
     assert(
         #scheduledTimers == scheduledBefore + 1 and refreshTimer.Method == "GuildDisplayRefresh",
@@ -1449,10 +1455,14 @@ do
     assert(guildDisplayRefreshes == 1, "firing the refresh should redraw once")
     assert(AngryEra._guildDisplayRefreshTimer == nil, "firing should clear the refresh token")
 
-    AngryEra:GUILD_ROSTER_UPDATE("GUILD_ROSTER_UPDATE", false)
+    AngryEra:GUILD_ROSTER_UPDATE("GUILD_ROSTER_UPDATE", true)
     assert(
         #scheduledTimers == scheduledBefore + 2,
         "a settled refresh should allow the next roster update to reschedule"
+    )
+    assert(
+        CountCalls("request-guild-roster") == (testClassic and 1 or 0),
+        "only a Classic roster event with a true request flag should request one roster update"
     )
     assert(AngryEra:CancelTimer(AngryEra._guildDisplayRefreshTimer), "the refresh timer must be cancelable on disable")
     AngryEra._guildDisplayRefreshTimer = nil

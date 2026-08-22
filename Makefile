@@ -102,6 +102,7 @@ test-model-delegated-authority:
 test-init-lifecycle:
 	@command -v $(LUA_RUN) >/dev/null 2>&1 || { echo "Error: $(LUA_RUN) not found."; exit 1; }
 	@$(LUA_RUN) tests/init_lifecycle.lua
+	@$(LUA_RUN) tests/init_lifecycle.lua classic
 
 test-identity-meta:
 	@command -v $(LUA_RUN) >/dev/null 2>&1 || { echo "Error: $(LUA_RUN) not found."; exit 1; }
