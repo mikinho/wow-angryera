@@ -1,3 +1,13 @@
+## Unreleased
+
+* Performance: On-screen rendering now streams Mustache output into fixed byte and line budgets, limits layout expansion work, and submits only the visible 70-line window to the display frame. Oversized results end with a visible truncation notice instead of allocating or iterating over unbounded output.
+* Performance: Group-chat output now sanitizes malformed UI escapes and UTF-8 in linear time, bounds rendered preprocessing to 32 KiB, and retains the existing 100-message delivery cap without splitting generated hyperlinks.
+* Safety: Posting-ready Output exports now end with an explicit notice when template expansion reaches the shared rendering budget instead of silently presenting partial text.
+* Safety: Paced chat output now owns a cancelable generation, revalidates permission and channel before each delayed message, and stops across disable, group, roster, and leadership boundaries.
+* Fix: Overlapping display-recovery requests now use monotonic generations, so accepting a newer correlated response retires only older work while preserving its paired response and later requests.
+* Fix: The page-tree Delete shortcut now consumes only handled Delete presses, suspends keyboard capture during combat lockdown, and restores ordinary key propagation without polling.
+* Developer: The strict validation gate now runs the complete regression suite under both Lua and LuaJIT.
+
 ## v3.3.0
 
 * Release: This production release introduces delegated Raid Control and consolidates every change since v3.2.3.

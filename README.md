@@ -192,6 +192,7 @@ The output source depends on how you invoke it:
 - The **Output Assignment to Chat** keybinding and `/ae output` output the actively displayed page.
 - Output automatically chooses the appropriate available group chat channel.
 - Leaders and raid assistants may output while grouped.
+- Outgoing text is sanitized and wrapped on UTF-8-safe boundaries. A single run is bounded to 32 KiB of rendered text and 100 chat messages; starting another run or changing group, roster, leadership, permission, or channel cancels the remaining messages.
 
 Use **Chat Output Format** in `/ae` to choose spell names or acronyms.
 
@@ -663,7 +664,7 @@ Right-click a page or category and choose **Export**:
 - **Encoded AA** is the best format for transferring or backing up complete AngryEra data. Its export window has **Include variables and metadata** checked by default; uncheck it when you intentionally want to share only the assignment content and organization.
 - **JSON** is useful for structured interchange.
 - **Markdown** is convenient for Discord, documents, or manual editing.
-- **Output** resolves templates and produces posting-ready text while preserving descriptive raid-target tags such as `{SKULL}`, `{X}`, and `{SQUARE}`.
+- **Output** resolves templates and produces posting-ready text while preserving descriptive raid-target tags such as `{SKULL}`, `{X}`, and `{SQUARE}`. If rendered output reaches the shared safety budget, the copied text ends with an explicit truncation notice.
 
 A standalone page export contains only variables and metadata declared directly on that page; inherited category values are not flattened into it. A category export applies the option recursively to that category, every nested category, and every page, preserving their inheritance structure. Values inherited from above the selected category are not included, so export the highest category whose context the recipient needs.
 
@@ -711,6 +712,8 @@ Use `{icon spell_holy_sealofprotection}` to insert a game texture. The following
 - **Other:** `{hs}`, `{healthstone}`, `{bl}`, `{bloodlust}`
 
 Named raid targets become native `{rt1}` through `{rt8}` tokens when output to in-game chat. **Export → Output** preserves the descriptive tags as written for Discord and document posts.
+
+Rendering is bounded before text reaches the on-screen frame. AngryEra retains at most 64 KiB and 512 rendered lines, expands no more than eight `{layout}` blocks, and submits only the visible 70-line window. If a page exceeds a budget, the display ends with an **AngryEra: display truncated** notice.
 
 ## Display settings
 

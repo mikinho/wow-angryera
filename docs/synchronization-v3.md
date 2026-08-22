@@ -161,9 +161,20 @@ variables.
   Chat output through the active display context never falls back; a missing
   exact tuple produces no chat message.
 - `{page}` resolves from the page passed to the renderer, never from global
-  display state.
+  display state. Group chat sanitizes that untrusted name; posting-ready Output
+  export preserves literal pipes in it.
 - Group chat continues to auto-select instance, raid, or party channels unless
   a later feature adds an explicit override.
+- Group-chat rendering is capped at 32 KiB before wrapping and at 100 messages.
+  Text is sanitized and split on UTF-8-safe boundaries without cutting generated
+  hyperlinks. Each delayed message revalidates output permission and the selected
+  channel; disable, group, roster, leadership, or replacement-output boundaries
+  invalidate the remaining generation.
+- On-screen rendering streams Mustache output into a 64 KiB, 512-line budget,
+  expands at most eight layout blocks, and sends only the visible 70-line window
+  to the frame. A visible marker identifies truncated output; posting-ready
+  Output export appends a plain-text marker rather than silently copying a
+  partial result.
 
 ## Protocol
 
@@ -392,6 +403,13 @@ correlations are retained long enough for throttled multipart responses.
 The correlated one-client response to `DISPLAY_REQUEST` also uses the shorter
 watchdog; only an uncorrelated page promised to the whole group uses the longer
 raid-safe grace period.
+
+Overlapping `DISPLAY_REQUEST` recovery attempts carry monotonic local
+generations. Once either correlated response leg for a newer generation is
+accepted, pending generations for the same target that are strictly older are
+retired. The accepted request's paired leg and any later request remain valid,
+so delayed traffic cannot roll storage or authority back without canceling
+newer recovery work.
 
 The current leader may also select an exact, already validated page/context
 tuple cached under a former publisher or protocol session. The receiver
