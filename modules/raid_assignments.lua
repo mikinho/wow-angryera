@@ -193,6 +193,27 @@ local function IsRaidLeader(self)
     return called and leader == true
 end
 
+local function IsLegacyAssistantDisplay(self)
+    if type(self.IsProtocolDisplayedSnapshotCanonical) == "function" then
+        local called, canonical = pcall(self.IsProtocolDisplayedSnapshotCanonical, self)
+        if called then
+            return canonical ~= true
+        end
+    end
+    if type(self.IsLegacyRaidModeActive) ~= "function" or self:IsLegacyRaidModeActive() ~= true then
+        return false
+    end
+    if type(self.GetProtocolDisplayAuthority) ~= "function" or type(self.GetGroupRole) ~= "function" then
+        return true
+    end
+    local authorityOk, authority = pcall(self.GetProtocolDisplayAuthority, self)
+    if not authorityOk or type(authority) ~= "table" or authority.LegacyAuthority ~= true then
+        return true
+    end
+    local roleOk, role = pcall(self.GetGroupRole, self, authority.Sender)
+    return not roleOk or role ~= "leader"
+end
+
 local function NormalizeRole(value, enumApi)
     if type(value) == "string" then
         local role = value:upper()
@@ -697,6 +718,10 @@ function AngryEra:PollDisplayedRaidAssignments(generation)
     if not IsRaidLeader(self) then
         return false, "not-raid-leader"
     end
+    if IsLegacyAssistantDisplay(self) then
+        self:ResetDisplayedRaidAssignmentState()
+        return false, "legacy-assistant-publisher"
+    end
     if InCombat() then
         return true, "queued"
     end
@@ -865,6 +890,10 @@ function AngryEra:ObserveDisplayedRaidAssignments(snapshot, variableError)
     local meta = type(snapshot) == "table" and snapshot.Meta or nil
     local tanksPresent, tanks = MetadataEntry(meta, "TANKS")
     local assistsPresent, assists = MetadataEntry(meta, "ASSISTS")
+    if IsLegacyAssistantDisplay(self) then
+        self:ResetDisplayedRaidAssignmentState()
+        return false, "legacy-assistant-publisher"
+    end
     if variableError ~= nil then
         local failureScope = reference
                 and IntentSignature(reference, tanksPresent, tanks, assistsPresent, assists) .. "\031context:" .. tostring(

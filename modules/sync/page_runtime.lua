@@ -1310,6 +1310,19 @@ local function PreparationOptions(options)
     }
 end
 
+local function ConsumeLegacyTakeoverOption(self, options)
+    local takeover = rawget(options, "LegacyTakeover")
+    if takeover ~= nil and type(takeover) ~= "boolean" then
+        return nil, "invalid-legacy-takeover-option"
+    end
+    options.LegacyTakeover = nil
+    if takeover ~= true or type(self.CanInitiateLegacyDisplay) ~= "function" then
+        return false
+    end
+    local called, allowed = pcall(self.CanInitiateLegacyDisplay, self)
+    return called and allowed == true
+end
+
 local function BuildAncestorDistances(page)
     if not IsPlainTable(AngryAssign_Categories) then
         return nil, "invalid-active-page-records"
@@ -1948,15 +1961,19 @@ end
 -- Every successful preparation caches its new exact tuple, but does not select
 -- it as the active display.
 function AngryEra:PrepareActivePageUpsert(pageId, options)
-    if not CanPublish(self, "pageUpsert") then
-        return nil, "local-page-publish-not-authorized"
-    end
     if not IsPositiveLocalId(pageId) then
         return nil, "invalid-local-page-id"
     end
     local safeOptions, optionsError = PreparationOptions(options)
     if not safeOptions then
         return nil, optionsError
+    end
+    local legacyTakeover, takeoverError = ConsumeLegacyTakeoverOption(self, safeOptions)
+    if legacyTakeover == nil then
+        return nil, takeoverError
+    end
+    if not CanPublish(self, "pageUpsert") and not legacyTakeover then
+        return nil, "local-page-publish-not-authorized"
     end
     local hashCallback, hashError = GetHashCallback(self)
     if not hashCallback then
@@ -2057,10 +2074,6 @@ function AngryEra:BuildActiveDisplayPayload(pageId, options)
     if not IsPositiveLocalId(pageId) then
         return nil, "invalid-local-page-id"
     end
-    if not CanPublish(self, "pageUpsert") then
-        return nil, "local-page-publish-not-authorized"
-    end
-
     local page = IsPlainTable(AngryAssign_Pages) and AngryAssign_Pages[pageId] or nil
     if not IsPlainTable(page) then
         return nil, "missing-local-page"

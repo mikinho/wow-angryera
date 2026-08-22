@@ -49,6 +49,8 @@ local roleAvailabilityReads = 0
 local delegatedControl
 local rawDelegatedControl
 local forceUnitLeaderFalse = false
+local legacyMode = false
+local protocolDisplayAuthority
 
 local function MemberByUnit(unit)
     local index = type(unit) == "string" and tonumber(unit:match("^raid(%d+)$")) or nil
@@ -155,6 +157,24 @@ function AngryEra:IsPlayerRaidLeader()
     return isLeader
 end
 
+function AngryEra:IsLegacyRaidModeActive()
+    return legacyMode
+end
+
+function AngryEra:GetProtocolDisplayAuthority()
+    return protocolDisplayAuthority
+end
+
+function AngryEra:GetGroupRole(player)
+    if player == "Leader-Home" then
+        return "leader"
+    end
+    if player == "Healer-Home" or player == "Publisher-Home" then
+        return "assistant"
+    end
+    return "member"
+end
+
 function AngryEra:GetDisplayedNote()
     return currentSnapshot
 end
@@ -255,6 +275,8 @@ local function Reset()
     delegatedControl = nil
     rawDelegatedControl = nil
     forceUnitLeaderFalse = false
+    legacyMode = false
+    protocolDisplayAuthority = nil
 end
 
 local names = assert(raidAssignments.ParseNameList(" Tank , Assist-Home "))
@@ -303,6 +325,36 @@ local callCount = #calls
 currentSnapshot = Reference("page-c", 3, {})
 requested, status = AngryEra:ObserveDisplayedRaidAssignments(currentSnapshot)
 assert(not requested and status == "unmanaged" and #calls == callCount, "absent directives do nothing")
+
+-- Page-only Legacy authority never proxies protected Blizzard role or assist
+-- operations through the actual leader on behalf of an assistant publisher.
+Reset()
+legacyMode = true
+protocolDisplayAuthority = {
+    LegacyAuthority = true,
+    Sender = "Publisher-Home",
+}
+currentSnapshot = Reference("legacy-assistant", 1, {
+    TANKS = "Newtank",
+    ASSISTS = "Assist",
+})
+requested, status = AngryEra:ObserveDisplayedRaidAssignments(currentSnapshot)
+assert(
+    not requested and status == "legacy-assistant-publisher" and next(timers) == nil,
+    "an assistant-authored Legacy display must not schedule protected raid assignments"
+)
+assert(#calls == 0, "Legacy assistant metadata must not mutate Blizzard raid state")
+
+Reset()
+currentSnapshot = Reference("legacy-race", 1, { TANKS = "Newtank" })
+assert(AngryEra:ObserveDisplayedRaidAssignments(currentSnapshot), "canonical assignment setup should schedule")
+legacyMode = true
+protocolDisplayAuthority = {
+    LegacyAuthority = true,
+    Sender = "Publisher-Home",
+}
+DrainTimers()
+assert(#calls == 0, "a Legacy assistant rotation before the timer fires must cancel protected work")
 
 -- Assistant requests accumulate across page changes because later pages never
 -- demote authority granted by earlier pages or by the Blizzard raid leader.

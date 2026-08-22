@@ -474,6 +474,23 @@ function AngryEra_ApplyAutoMarkers(meta, vars, displayIdentity)
 end
 
 if AngryEra then
+    local function IsLegacyAssistantAuthority(self)
+        if type(self.IsProtocolDisplayedSnapshotCanonical) == "function" then
+            local called, canonical = pcall(self.IsProtocolDisplayedSnapshotCanonical, self)
+            if called then
+                return canonical ~= true
+            end
+        end
+        if type(self.IsLegacyRaidModeActive) ~= "function" or self:IsLegacyRaidModeActive() ~= true then
+            return false
+        end
+        if type(self.IsPlayerRaidLeader) ~= "function" then
+            return true
+        end
+        local checked, isLeader = pcall(self.IsPlayerRaidLeader, self)
+        return not checked or isLeader ~= true
+    end
+
     local function DisplayedPageIdentity(self)
         if type(self.GetDisplayedNote) ~= "function" then
             return nil
@@ -498,7 +515,7 @@ if AngryEra then
         if
             (IsInRaid() or IsInGroup())
             and type(self.IsLocalAngryEraAuthority) == "function"
-            and not self:IsLocalAngryEraAuthority()
+            and (not self:IsLocalAngryEraAuthority() or IsLegacyAssistantAuthority(self))
         then
             local meta = type(self.GetDisplayedMeta) == "function" and self:GetDisplayedMeta() or nil
             local vars = type(self.GetDisplayedVars) == "function" and self:GetDisplayedVars() or nil
@@ -518,6 +535,7 @@ if AngryEra then
             (IsInRaid() or IsInGroup())
             and type(self.IsLocalAngryEraAuthority) == "function"
             and self:IsLocalAngryEraAuthority()
+            and not IsLegacyAssistantAuthority(self)
         then
             for _, state in pairs(autoMarkerStates) do
                 state.CleanupOnly = nil
@@ -539,7 +557,7 @@ if AngryEra then
         if
             (IsInRaid() or IsInGroup())
             and type(self.IsLocalAngryEraAuthority) == "function"
-            and not self:IsLocalAngryEraAuthority()
+            and (not self:IsLocalAngryEraAuthority() or IsLegacyAssistantAuthority(self))
         then
             return 0
         end

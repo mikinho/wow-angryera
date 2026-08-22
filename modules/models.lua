@@ -511,12 +511,13 @@ end
 function AngryEra:DisplayPage(id, options)
     local retry = type(options) == "table" and options.AutoAdvanceRetry or nil
     local forcePublication = type(options) == "table" and options.ForcePublication == true
+    local legacyTakeover = options == nil or (type(options) == "table" and options.LegacyTakeover == true)
 
     if not CanPublishSharedDisplay(self) then
         return nil, "not-angryera-authority", false, "not-angryera-authority"
     end
 
-    local published, displayResult, activatedLocally = self:SendDisplay(id, forcePublication)
+    local published, displayResult, activatedLocally = self:SendDisplay(id, forcePublication, legacyTakeover)
     if activatedLocally ~= true then
         self:Print(RED_FONT_COLOR_CODE .. "Unable to display the page: " .. tostring(displayResult) .. "|r")
         return nil, displayResult, false, displayResult
@@ -1750,7 +1751,7 @@ function AngryEra:ClearDisplayed(publish)
         and type(self.CanLocalPlayerPublish) == "function"
         and self:CanLocalPlayerPublish("display")
     then
-        published, publishError = self:SendDisplay(nil, true)
+        published, publishError = self:SendDisplay(nil, true, true)
     end
 
     self:UpdateDisplayed()

@@ -42,6 +42,15 @@ local NON_MUTATING_ACTIONS = {
     acknowledgement = true,
 }
 
+-- Legacy authority deliberately grants only the transport operations needed
+-- to rotate one active page publisher.  It does not inherit the rest of the
+-- leader-only mutation surface.
+local LEGACY_PUBLISHER_ACTIONS = {
+    display = true,
+    pageUpsert = true,
+    changeResult = true,
+}
+
 AngryEra.permissionActions = {
     normal = NORMAL_ACTIONS,
     leaderOnly = LEADER_ONLY_ACTIONS,
@@ -50,6 +59,10 @@ AngryEra.permissionActions = {
 
 local function IsGrouped()
     return IsInRaid() or IsInGroup()
+end
+
+local function IsRaidGroup()
+    return IsInRaid() == true
 end
 
 local function NormalizePlayerName(player)
@@ -272,6 +285,70 @@ function AngryEra:IsDelegatedRaidController(player)
     return control ~= nil and SamePlayer(control.Controller, player)
 end
 
+--- Returns whether this installation is currently operating with rotating
+-- legacy raid authority. Standard mode enters this state only after bounded
+-- leader discovery reports the leader addon unavailable; the explicit legacy
+-- setting enters it immediately. Parties and delegated-control tenures never
+-- use legacy authority.
+-- @treturn boolean active
+function AngryEra:IsLegacyRaidModeActive()
+    if not IsRaidGroup() or RawDelegatedRaidControl(self) ~= nil then
+        return false
+    end
+    if type(self.IsProtocolLegacyAuthorityEnabled) == "function" then
+        local called, enabled = pcall(self.IsProtocolLegacyAuthorityEnabled, self)
+        if called then
+            return enabled == true
+        end
+    end
+    local receiveMode = self:GetConfig("receiveMode")
+    if receiveMode == "legacy" then
+        return true
+    end
+    if receiveMode ~= "standard" or type(self.GetProtocolLeaderAddonStatus) ~= "function" then
+        return false
+    end
+    local called, status = pcall(self.GetProtocolLeaderAddonStatus, self)
+    return called and type(status) == "table" and status.Status == "missing"
+end
+
+--- Returns whether a current raid leader/assistant may initiate a manual
+-- legacy DISPLAY takeover. This is eligibility, not current canonical
+-- authority; the exact publisher session is bound only after its DISPLAY is
+-- queued successfully.
+-- @tparam[opt] string player Player name, defaulting to the local player.
+-- @treturn boolean allowed
+function AngryEra:CanInitiateLegacyDisplay(player)
+    if not self:IsLegacyRaidModeActive() then
+        return false
+    end
+    local role = self:GetGroupRole(player or PlayerFullName())
+    return role == "leader" or role == "assistant"
+end
+
+local function BoundLegacyAuthority(self, onlineOnly)
+    if not self:IsLegacyRaidModeActive() or type(self.GetProtocolDisplayAuthority) ~= "function" then
+        return nil
+    end
+    local called, authority = pcall(self.GetProtocolDisplayAuthority, self)
+    if
+        not called
+        or type(authority) ~= "table"
+        or authority.LegacyAuthority ~= true
+        or type(authority.Sender) ~= "string"
+    then
+        return nil
+    end
+    local role = self:GetGroupRole(authority.Sender)
+    if role ~= "leader" and role ~= "assistant" then
+        return nil
+    end
+    if onlineOnly and not IsPlayerOnline(authority.Sender) then
+        return nil
+    end
+    return authority
+end
+
 --- Returns the single player allowed to publish canonical AngryEra state.
 -- While a lease exists, an invalid/offline controller fails closed instead of
 -- silently falling back to the Blizzard leader and creating two authorities.
@@ -286,6 +363,13 @@ function AngryEra:GetAngryEraAuthority(onlineOnly)
         end
         return EnsureUnitFullName(control.Controller)
     end
+    local legacyAuthority = BoundLegacyAuthority(self, onlineOnly)
+    if legacyAuthority then
+        return EnsureUnitFullName(legacyAuthority.Sender)
+    end
+    if self:IsLegacyRaidModeActive() then
+        return nil
+    end
     if type(self.GetRaidLeader) ~= "function" then
         return nil
     end
@@ -296,6 +380,15 @@ end
 function AngryEra:IsLocalAngryEraAuthority()
     if not IsGrouped() then
         return true
+    end
+    if self:IsLegacyRaidModeActive() then
+        local authority = BoundLegacyAuthority(self)
+        local session = type(self.GetProtocolSession) == "function" and self:GetProtocolSession() or nil
+        return authority ~= nil
+            and SamePlayer(authority.Sender, PlayerFullName())
+            and type(session) == "table"
+            and authority.SenderInstallationId == session.InstallationId
+            and authority.SenderSessionId == session.SessionId
     end
     local authority = self:GetAngryEraAuthority()
     if not SamePlayer(authority, PlayerFullName()) then
@@ -328,7 +421,7 @@ function AngryEra:CanReceiveFrom(sender, action)
         return false
     end
     if action == "controlRequest" then
-        return role == "assistant" and self:IsQualifiedAssistant(sender)
+        return not self:IsLegacyRaidModeActive() and role == "assistant" and self:IsQualifiedAssistant(sender)
     end
     if action == "controlGrant" or action == "controlRevoke" or action == "controlResult" then
         return role == "leader"
@@ -343,7 +436,21 @@ function AngryEra:CanReceiveFrom(sender, action)
     end
     local delegatedController = self:IsDelegatedRaidController(sender)
     local hasDelegatedControl = RawDelegatedRaidControl(self) ~= nil
-    if receiveMode ~= "standard" and receiveMode ~= "leaderOnly" then
+    local legacyMode = self:IsLegacyRaidModeActive()
+    if legacyMode then
+        if action == "display" then
+            return role == "leader" or role == "assistant"
+        end
+        if action == "pageUpsert" or action == "changeResult" then
+            local authority = BoundLegacyAuthority(self)
+            return authority ~= nil and SamePlayer(authority.Sender, sender)
+        end
+        if action == "changeProposal" then
+            return role == "leader" or role == "assistant"
+        end
+        return role == "leader"
+    end
+    if receiveMode ~= "standard" and receiveMode ~= "leaderOnly" and receiveMode ~= "legacy" then
         return delegatedController or (not hasDelegatedControl and role == "leader")
     end
     if receiveMode == "leaderOnly" or LEADER_ONLY_ACTIONS[action] then
@@ -379,9 +486,21 @@ function AngryEra:CanLocalPlayerPublish(action)
         -- A requester cannot know the leader installation's trust policy.
         -- Any raid assistant may attempt; the leader's CanReceiveFrom check is
         -- the authoritative qualification gate.
-        return role == "assistant"
+        return not self:IsLegacyRaidModeActive() and role == "assistant"
     end
     if action == "controlGrant" or action == "controlRevoke" or action == "controlResult" then
+        return role == "leader"
+    end
+    if self:IsLegacyRaidModeActive() then
+        if action == "display" then
+            return role == "leader" or role == "assistant"
+        end
+        if action == "pageUpsert" or action == "changeResult" then
+            return LEGACY_PUBLISHER_ACTIONS[action] and self:IsLocalAngryEraAuthority()
+        end
+        if action == "changeProposal" then
+            return role == "leader" or role == "assistant"
+        end
         return role == "leader"
     end
     if LEADER_ONLY_ACTIONS[action] then
@@ -394,6 +513,46 @@ function AngryEra:CanLocalPlayerPublish(action)
         return true
     end
     return role == "assistant"
+end
+
+local function ExactActivePageMatches(self, entity)
+    if
+        type(entity) ~= "table"
+        or type(rawget(entity, "Id")) ~= "number"
+        or type(AngryAssign_State) ~= "table"
+        or rawget(AngryAssign_State, "displayed") ~= entity.Id
+        or type(self.GetActiveDisplayReference) ~= "function"
+    then
+        return false
+    end
+
+    local referenceChecked, reference = pcall(self.GetActiveDisplayReference, self)
+    return referenceChecked
+        and type(reference) == "table"
+        and reference.SyncId == entity.SyncId
+        and reference.Revision == rawget(entity, "Revision")
+        and reference.RevisionId == rawget(entity, "RevisionId")
+        and type(reference.ContextRevisionId) == "string"
+end
+
+--- Returns whether the local player may publish this specific page revision.
+-- Canonical authority retains background-page publication. In Legacy mode an
+-- assistant publisher is restricted to the exact active tuple; this prevents
+-- cached remote or locally owned background pages from being rebroadcast.
+-- The actual raid leader retains canonical background-page behavior.
+-- @tparam table entity Page entity proposed for publication.
+-- @treturn boolean allowed
+function AngryEra:CanLocalPlayerPublishPage(entity)
+    if not self:CanLocalPlayerPublish("pageUpsert") then
+        return false
+    end
+    if not IsGrouped() or not self:IsLegacyRaidModeActive() then
+        return true
+    end
+    if self:GetGroupRole(PlayerFullName()) == "leader" then
+        return true
+    end
+    return ExactActivePageMatches(self, entity)
 end
 
 --- Returns whether the local player may broadcast a version-check query.
@@ -500,28 +659,11 @@ function AngryEra:CanEditEntityLocally(entity)
     -- The current authority may canonically edit a cached background page using
     -- its retained authoritative wire hierarchy. Non-canonical publishers are
     -- limited to proposals for the exact active tuple.
-    local commitChecked, canCommitPage = pcall(self.CanLocalPlayerPublish, self, "pageUpsert")
+    local commitChecked, canCommitPage = pcall(self.CanLocalPlayerPublishPage, self, entity)
     if commitChecked and canCommitPage == true and IsGrouped() then
         return true
     end
-    if
-        type(rawget(entity, "Id")) ~= "number"
-        or type(AngryAssign_State) ~= "table"
-        or rawget(AngryAssign_State, "displayed") ~= entity.Id
-        or type(self.GetActiveDisplayReference) ~= "function"
-    then
-        return false
-    end
-
-    local referenceChecked, reference = pcall(self.GetActiveDisplayReference, self)
-    if
-        not referenceChecked
-        or type(reference) ~= "table"
-        or reference.SyncId ~= entity.SyncId
-        or reference.Revision ~= rawget(entity, "Revision")
-        or reference.RevisionId ~= rawget(entity, "RevisionId")
-        or type(reference.ContextRevisionId) ~= "string"
-    then
+    if not ExactActivePageMatches(self, entity) then
         return false
     end
     return IsGrouped() and self:CanLocalPlayerPublish("changeProposal")
@@ -534,6 +676,9 @@ end
 --- Returns whether this receiver accepts shared display/page state from its authority.
 function AngryEra:IsValidRaid()
     if not IsGrouped() then
+        return true
+    end
+    if self:IsLegacyRaidModeActive() then
         return true
     end
     local authority = self:GetAngryEraAuthority()
@@ -581,7 +726,8 @@ function AngryEra:ReceiveModeUpdated(previousMode)
     local receiveMode = self:GetConfig("receiveMode")
     local control = RawDelegatedRaidControl(self)
     local localPlayer = PlayerFullName()
-    local localController = receiveMode == "ignoreShared"
+    local delegationIncompatible = receiveMode == "ignoreShared" or receiveMode == "legacy"
+    local localController = delegationIncompatible
         and control ~= nil
         and SamePlayer(control.Controller, localPlayer)
         and type(self.IsLocalAngryEraAuthority) == "function"
@@ -594,27 +740,39 @@ function AngryEra:ReceiveModeUpdated(previousMode)
         self:PermissionsUpdated()
         if type(self.Print) == "function" then
             self:Print(
-                "The active Raid Controller must accept shared changes. Ask the raid leader to reclaim Raid Control first."
+                "The active Raid Controller cannot change authority mode. Ask the raid leader to reclaim Raid Control first."
             )
         end
         return false, "raid-controller-sharing-required"
     end
 
-    local localLeader = receiveMode == "ignoreShared"
+    local localLeader = delegationIncompatible
         and control ~= nil
         and SamePlayer(control.Leader, localPlayer)
         and self:GetGroupRole(localPlayer) == "leader"
     if localLeader and AngryEra._protocolStarted and type(self.ReconcileDelegatedRaidControl) == "function" then
-        local called, reconciled = pcall(self.ReconcileDelegatedRaidControl, self, "raid-leader-ignore-shared")
+        local reconcileReason = receiveMode == "legacy" and "raid-leader-legacy-mode" or "raid-leader-ignore-shared"
+        local called, reconciled = pcall(self.ReconcileDelegatedRaidControl, self, reconcileReason)
         self:UpdateSelected()
         if called and reconciled == true and RawDelegatedRaidControl(self) == nil then
+            if AngryEra._protocolStarted and type(self.ProtocolReceiveModeChanged) == "function" then
+                pcall(self.ProtocolReceiveModeChanged, self, previousMode, receiveMode)
+            end
             return true, "raid-controller-revoked"
         end
         return false, "raid-controller-revoke-pending"
     end
 
     self:PermissionsUpdated()
-    if AngryEra._protocolStarted and previousMode == "ignoreShared" and receiveMode ~= "ignoreShared" then
+    if AngryEra._protocolStarted and type(self.ProtocolReceiveModeChanged) == "function" then
+        pcall(self.ProtocolReceiveModeChanged, self, previousMode, receiveMode)
+    end
+    if
+        AngryEra._protocolStarted
+        and previousMode == "ignoreShared"
+        and receiveMode ~= "ignoreShared"
+        and receiveMode ~= "legacy"
+    then
         return self:SendRequestDisplay()
     end
     return false, "not-needed"

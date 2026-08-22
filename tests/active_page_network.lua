@@ -60,14 +60,22 @@ local calls = {}
 local timers = {}
 local canceled = {}
 local failNextTimer = false
+local failDisplayRequest = false
 local preparationCount = 0
 local nextActivationError
 local failPageSend = false
 local failPageRequest = false
 local canPublishDisplay = true
 local canPublishPage = true
+local canPublishSpecificPage = true
 local canPublishChangeProposal = true
 local canReceiveDisplay = true
+local legacyModeActive = false
+local legacyAuthority
+local legacyTakeoverEligible = false
+local markedMissingLeaders = {}
+local legacyDisplayRequests = 0
+local localDisplayProvenance
 local completeActiveTransfersImmediately = true
 local activePageTransfer
 local canceledActiveTransfers = 0
@@ -102,12 +110,49 @@ function AngryEra:CanLocalPlayerPublish(action)
     return action == "pageUpsert" and canPublishPage
 end
 
+function AngryEra:CanLocalPlayerPublishPage(page)
+    return canPublishSpecificPage and type(page) == "table" and self:CanLocalPlayerPublish("pageUpsert")
+end
+
 function AngryEra:CanReceiveFrom(_, action)
     return action ~= "display" or canReceiveDisplay
 end
 
 function AngryEra:GetAngryEraAuthority()
+    if legacyModeActive then
+        return legacyAuthority
+    end
     return self:GetRaidLeader(true)
+end
+
+function AngryEra:IsLegacyRaidModeActive()
+    return legacyModeActive
+end
+
+function AngryEra:IsLocalAngryEraAuthority()
+    return legacyModeActive and legacyAuthority == currentPlayer
+end
+
+function AngryEra:CanInitiateLegacyDisplay()
+    return legacyModeActive and legacyTakeoverEligible
+end
+
+function AngryEra:ObserveProtocolLocalDisplaySelection(options)
+    local selectionIsLegacy = type(options) == "table" and options.LegacyAuthority == true
+    localDisplayProvenance = {
+        Canonical = not selectionIsLegacy or currentPlayer == "Leader-Realm",
+        LegacyAuthority = selectionIsLegacy,
+        Sender = currentPlayer,
+    }
+    return true, localDisplayProvenance
+end
+
+function AngryEra:MarkProtocolLeaderAddonUnavailable(expectedLeader)
+    markedMissingLeaders[#markedMissingLeaders + 1] = expectedLeader
+    legacyModeActive = true
+    legacyAuthority = nil
+    legacyTakeoverEligible = true
+    return true
 end
 
 function AngryEra:GetDelegatedRaidControl()
@@ -291,10 +336,11 @@ function AngryEra:SendProtocolActivePageUpsert(payload, callback, callbackArg)
     return true, "page-message"
 end
 
-function AngryEra:SendProtocolDisplay(payload)
+function AngryEra:SendProtocolDisplay(payload, options)
     calls[#calls + 1] = {
         Type = "DISPLAY",
         Payload = payload,
+        Options = options,
     }
     return true, "display-message"
 end
@@ -304,7 +350,18 @@ function AngryEra:SendProtocolDisplayRequest(target)
         Type = "DISPLAY_REQUEST",
         Target = target,
     }
+    if failDisplayRequest then
+        return false, "request-failed"
+    end
     return true, "request-message"
+end
+
+function AngryEra:SendProtocolLegacyDisplayRequest()
+    legacyDisplayRequests = legacyDisplayRequests + 1
+    calls[#calls + 1] = {
+        Type = "LEGACY_DISPLAY_REQUEST",
+    }
+    return true, "legacy-request-message"
 end
 
 function AngryEra:SendProtocolPageRequest(target, displayEnvelope, reference)
@@ -624,6 +681,13 @@ assert(sent and type(result) == "table", "page publication should return its pre
 assert(preparationCount == preparationBeforePage + 1, "page publication should prepare once")
 assert(calls[#calls].Type == "PAGE_UPSERT", "page publication should use protocol v3")
 
+local callsBeforeSpecificPageDenial = #calls
+canPublishSpecificPage = false
+sent, result = AngryEra:SendPageMessage(5)
+assert(not sent and result == "unauthorized", "page publication should enforce page-specific authority")
+assert(#calls == callsBeforeSpecificPageDenial, "page-specific denial must stop before preparation or transport")
+canPublishSpecificPage = true
+
 callsBeforeCachedDisplay = #calls
 local timersBeforeDisplayAfterPageSend = #timers
 sent, result, activatedLocally = AngryEra:SendDisplayMessage(5)
@@ -843,6 +907,48 @@ sent, result = AngryEra:RetryDisplayRequest(disabledRetryWatchdog.Argument)
 assert(sent and result == "superseded", "a stopped disabled retry should remain inert")
 canReceiveDisplay = true
 
+do
+    sent, result = AngryEra:SendRequestDisplay()
+    assert(sent and result == "request-message", "leader-change coverage should start display discovery")
+    local formerLeaderWatchdog = timers[#timers]
+    members[1].Name = "Replacement-Realm"
+    local callsBeforeReplacementLeader = #calls
+    sent, result = AngryEra:RetryDisplayRequest(formerLeaderWatchdog.Argument)
+    assert(sent and result == "request-message", "a replacement leader should receive a fresh display request")
+    assert(
+        #calls == callsBeforeReplacementLeader + 1
+            and calls[#calls].Type == "DISPLAY_REQUEST"
+            and calls[#calls].Target == "Replacement-Realm",
+        "discovery should retarget the current leader tenure"
+    )
+    local replacementLeaderWatchdog = timers[#timers]
+    assert(replacementLeaderWatchdog.Delay == 3, "a replacement leader must receive the full bounded discovery budget")
+    assert(AngryEra:ResolveDisplayDiscovery(), "replacement-leader coverage should resolve its watchdog")
+    members[1].Name = "Leader-Realm"
+end
+
+do
+    sent, result = AngryEra:SendRequestDisplay()
+    assert(sent and result == "request-message", "failed-handoff coverage should start display discovery")
+    local formerLeaderWatchdog = timers[#timers]
+    members[1].Name = "Replacement-Realm"
+    failDisplayRequest = true
+    sent, result = AngryEra:RetryDisplayRequest(formerLeaderWatchdog.Argument)
+    assert(not sent and result == "request-failed", "a replacement-leader transport failure should be reported")
+    local replacementFirstRetry = timers[#timers]
+    assert(replacementFirstRetry.Delay == 3, "a failed replacement-leader send should start a fresh bounded budget")
+    sent, result = AngryEra:RetryDisplayRequest(replacementFirstRetry.Argument)
+    assert(not sent and result == "request-failed", "the failed replacement tenure should continue its retry budget")
+    local replacementSecondRetry = timers[#timers]
+    assert(
+        replacementSecondRetry.Delay == 5,
+        "transport failure must not repeatedly reset a replacement leader to the first retry delay"
+    )
+    failDisplayRequest = false
+    assert(AngryEra:ResolveDisplayDiscovery(), "failed-handoff coverage should resolve its watchdog")
+    members[1].Name = "Leader-Realm"
+end
+
 sent, result = AngryEra:SendRequestDisplay()
 assert(sent and result == "request-message", "bounded retry coverage should start a new display request")
 local boundedFirstRetry = timers[#timers]
@@ -854,13 +960,170 @@ assert(sent and result == "request-message", "bounded retry attempt three should
 local boundedFinalRetry = timers[#timers]
 assert(boundedFinalRetry.Delay == 13, "the final reserved retry should retain bounded backoff")
 local timersBeforeBoundedFinalRetry = #timers
+local callsBeforeBoundedFinalRetry = #calls
+local missingMarksBeforeBoundedFinalRetry = #markedMissingLeaders
+local legacyRequestsBeforeBoundedFinalRetry = legacyDisplayRequests
 sent, result = AngryEra:RetryDisplayRequest(boundedFinalRetry.Argument)
 assert(sent and result == "request-message", "the final bounded retry should send")
 assert(#timers == timersBeforeBoundedFinalRetry, "the final display retry must not schedule unbounded work")
+assert(
+    #markedMissingLeaders == missingMarksBeforeBoundedFinalRetry + 1
+        and markedMissingLeaders[#markedMissingLeaders] == "Leader-Realm",
+    "bounded discovery exhaustion should mark only its exact leader unavailable"
+)
+assert(
+    legacyDisplayRequests == legacyRequestsBeforeBoundedFinalRetry + 1
+        and #calls == callsBeforeBoundedFinalRetry + 2
+        and calls[callsBeforeBoundedFinalRetry + 1].Type == "DISPLAY_REQUEST"
+        and calls[callsBeforeBoundedFinalRetry + 1].Target == "Leader-Realm"
+        and calls[callsBeforeBoundedFinalRetry + 2].Type == "LEGACY_DISPLAY_REQUEST",
+    "bounded discovery exhaustion should issue exactly one group Legacy recovery request"
+)
 local callsAfterDisplayRetryBudget = #calls
 sent, result = AngryEra:RetryDisplayRequest(boundedFinalRetry.Argument)
 assert(sent and result == "superseded", "an exhausted display retry generation should be inert")
 assert(#calls == callsAfterDisplayRetryBudget, "an exhausted display retry must not send again")
+assert(
+    #markedMissingLeaders == missingMarksBeforeBoundedFinalRetry + 1
+        and legacyDisplayRequests == legacyRequestsBeforeBoundedFinalRetry + 1,
+    "an exhausted watchdog callback must not repeat leader detection or Legacy discovery"
+)
+
+do
+    -- Explicit Legacy has no bound publisher to whisper. Recovery is one group
+    -- request and does not install another standard discovery timer.
+    legacyModeActive = true
+    legacyAuthority = nil
+    legacyTakeoverEligible = true
+    local callsBeforeLegacyRequest = #calls
+    local timersBeforeLegacyRequest = #timers
+    local legacyRequestsBeforeExplicitRequest = legacyDisplayRequests
+    sent, result = AngryEra:SendRequestDisplay()
+    assert(sent and result == "legacy-request-message", "unbound Legacy discovery should use its group request")
+    assert(
+        #calls == callsBeforeLegacyRequest + 1
+            and calls[#calls].Type == "LEGACY_DISPLAY_REQUEST"
+            and legacyDisplayRequests == legacyRequestsBeforeExplicitRequest + 1,
+        "unbound Legacy discovery must not whisper DISPLAY_REQUEST to the raid leader"
+    )
+    assert(#timers == timersBeforeLegacyRequest, "unbound Legacy discovery must not create a standard watchdog")
+
+    local activeReferenceBeforeLegacy = activeDisplayReference
+    local pageFiveRevisionBeforeLegacy = pageRevisionIds[5]
+    local pageSixRevisionBeforeLegacy = pageRevisionIds[6]
+    pageRevisionIds[5] = "fcs32:12345688"
+    legacyAuthority = "OtherAssist-Realm"
+    canPublishPage = false
+
+    local callsBeforeAutomaticLegacyPublish = #calls
+    local timersBeforeAutomaticLegacyPublish = #timers
+    sent, result, activatedLocally = AngryEra:SendDisplay(5)
+    assert(
+        not sent and result == "unauthorized" and not activatedLocally,
+        "a noncurrent Legacy assistant must not auto-publish a display"
+    )
+    assert(
+        #calls == callsBeforeAutomaticLegacyPublish and #timers == timersBeforeAutomaticLegacyPublish,
+        "a rejected automatic Legacy publish must not activate, send, or schedule work"
+    )
+
+    local callsBeforeLegacyTakeover = #calls
+    sent, result, activatedLocally = AngryEra:SendDisplay(5, false, true)
+    assert(
+        sent and result == "scheduled" and activatedLocally,
+        "an eligible explicit Legacy takeover should activate and queue display control"
+    )
+    assert(
+        #calls == callsBeforeLegacyTakeover + 1 and calls[#calls].Type == "ACTIVATE",
+        "an explicit Legacy takeover should remain local until its coalesced control flush"
+    )
+    assert(
+        localDisplayProvenance
+            and localDisplayProvenance.LegacyAuthority == true
+            and localDisplayProvenance.Canonical == false,
+        "an assistant Legacy selection should suppress automation before debounce fires"
+    )
+    local legacyTakeoverControlTimer = timers[#timers]
+    assert(
+        legacyTakeoverControlTimer.Method == "SendPendingDisplayControl",
+        "an explicit Legacy takeover should use the normal coalesced display lane"
+    )
+
+    sent, result = AngryEra:SendPendingDisplayControl(legacyTakeoverControlTimer.Argument)
+    assert(sent and result == "display-message", "an eligible queued Legacy takeover should publish DISPLAY")
+    local legacyDisplayCall = calls[#calls]
+    assert(
+        legacyDisplayCall.Type == "DISPLAY"
+            and legacyDisplayCall.Options
+            and legacyDisplayCall.Options.LegacyAuthority == true
+            and legacyDisplayCall.Payload.PageFollows == true,
+        "an explicit Legacy takeover DISPLAY should carry authority and promise its exact page"
+    )
+    local legacyTakeoverPageTimer = timers[#timers]
+    assert(
+        legacyTakeoverPageTimer.Method == "SendDisplayPageMessage",
+        "a successful Legacy takeover should queue its active-page snapshot"
+    )
+
+    -- Protocol acceptance binds this installation before its promised page
+    -- callback runs, so the ordinary delayed permission recheck now succeeds.
+    legacyAuthority = currentPlayer
+    canPublishPage = true
+    sent, result = AngryEra:SendDisplayPageMessage(legacyTakeoverPageTimer.Argument)
+    assert(sent and result == "page-message", "the newly bound Legacy publisher should send its promised page")
+    assert(
+        #calls == callsBeforeLegacyTakeover + 3
+            and calls[callsBeforeLegacyTakeover + 1].Type == "ACTIVATE"
+            and calls[callsBeforeLegacyTakeover + 2].Type == "DISPLAY"
+            and calls[callsBeforeLegacyTakeover + 3].Type == "PAGE_UPSERT",
+        "a Legacy takeover should preserve activation, DISPLAY, then exact-page ordering"
+    )
+
+    pageRevisionIds[6] = "fcs32:22345688"
+    legacyAuthority = "OtherAssist-Realm"
+    canPublishPage = false
+    legacyTakeoverEligible = true
+    sent, result, activatedLocally = AngryEra:SendDisplay(6, false, true)
+    assert(
+        sent and result == "scheduled" and activatedLocally,
+        "delayed Legacy eligibility coverage should queue an explicit takeover"
+    )
+    local delayedLegacyTakeoverTimer = timers[#timers]
+    local callsBeforeDelayedLegacyTakeover = #calls
+    local timersBeforeDelayedLegacyTakeover = #timers
+    legacyTakeoverEligible = false
+    sent, result = AngryEra:SendPendingDisplayControl(delayedLegacyTakeoverTimer.Argument)
+    assert(not sent and result == "unauthorized", "a delayed Legacy takeover should recheck current eligibility")
+    assert(
+        #calls == callsBeforeDelayedLegacyTakeover and #timers == timersBeforeDelayedLegacyTakeover,
+        "lost Legacy eligibility must prevent delayed DISPLAY and page work"
+    )
+
+    currentPlayer = "Leader-Realm"
+    legacyAuthority = currentPlayer
+    canPublishPage = true
+    sent, result, activatedLocally = AngryEra:SendDisplay(6)
+    assert(
+        sent and result == "scheduled" and activatedLocally,
+        "the local leader should activate a forced-Legacy display before transport"
+    )
+    assert(
+        localDisplayProvenance
+            and localDisplayProvenance.LegacyAuthority == true
+            and localDisplayProvenance.Canonical == true,
+        "the actual leader's forced-Legacy local selection should remain automation-safe before debounce"
+    )
+    AngryEra:ResetDisplayPublicationState()
+    currentPlayer = "Publisher-Realm"
+
+    legacyModeActive = false
+    legacyAuthority = nil
+    legacyTakeoverEligible = false
+    canPublishPage = true
+    activeDisplayReference = activeReferenceBeforeLegacy
+    pageRevisionIds[5] = pageFiveRevisionBeforeLegacy
+    pageRevisionIds[6] = pageSixRevisionBeforeLegacy
+end
 
 currentPlayer = "Leader-Realm"
 sent, result = AngryEra:SendRequestDisplay()

@@ -28,6 +28,9 @@ AngryEra.utils.helpers = {
             end
         end
     end,
+    PlayerFullName = function()
+        return "Publisher-Home"
+    end,
 }
 
 assert(loadfile("modules/identity.lua"))("AngryEra", app)
@@ -190,6 +193,7 @@ local activeReference
 local autoApplyLayoutValue
 local autoApplyLayoutKey = "AUTOAPPLYLAYOUT"
 local localRaidLeader = false
+local legacyMode = false
 local failRaidApi = false
 local failScheduleTimer = false
 local rosterReadUnavailable = false
@@ -309,6 +313,14 @@ end
 
 function AngryEra:IsLocalAngryEraAuthority()
     return localRaidLeader
+end
+
+function AngryEra:IsLegacyRaidModeActive()
+    return legacyMode
+end
+
+function AngryEra:GetGroupRole(player)
+    return player == "Publisher-Home" and "assistant" or "member"
 end
 
 function AngryEra:ScheduleTimer(method, delay, ...)
@@ -869,6 +881,20 @@ Setup({ { Name = "Alice-Home", Subgroup = 1 } }, "Move/2: Alice")
 localRaidLeader = false
 applied, reason = RequestAndFinish("manual")
 assert(applied and reason == 1, "a qualified assistant may still apply manually")
+
+-- Legacy page publication does not turn an assistant into the automatic raid
+-- layout actor. Existing separately qualified manual layout use remains intact.
+Setup({ { Name = "Alice-Home", Subgroup = 1 } }, "Move/2: Alice")
+autoApplyLayoutValue = true
+localRaidLeader = true
+legacyMode = true
+AngryEra:ObserveDisplayedRaidLayout(activeReference)
+activeReference = Reference("page-b", 1, "revision-b", "context-b")
+applied, reason = AngryEra:ObserveDisplayedRaidLayout(activeReference)
+assert(not applied and reason == "not-raid-controller", "a Legacy assistant publisher must not auto-apply layouts")
+applied, reason = RequestAndFinish("manual")
+assert(applied and reason == 1, "Legacy must preserve separately qualified manual layout use")
+legacyMode = false
 
 -- Automatic observation is controller-only. A page seen during transient
 -- authority ordering retains one exact intent that settled control can retry.

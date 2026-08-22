@@ -145,8 +145,13 @@ local localPublish = {
     changeProposal = true,
     display = true,
 }
+local canInitiateLegacyDisplay = false
 function AngryEra:CanLocalPlayerPublish(action)
     return localPublish[action] == true
+end
+
+function AngryEra:CanInitiateLegacyDisplay()
+    return canInitiateLegacyDisplay
 end
 
 function AngryEra:IsPlayerRaidLeader()
@@ -836,7 +841,33 @@ accepted, result = AngryEra:AcceptActivePageUpsert(Auth(), latestSameSecondPaylo
 Assert(accepted and result.NoOp, "latest same-second context-only change is cached")
 local activeBeforePreparation = AngryEra:GetActiveDisplayReference()
 activelyStoredPage.Contents = "Locally edited while displayed"
+localPublish.pageUpsert = false
+do
+    local unauthorizedLegacyDisplay, unauthorizedLegacyError = AngryEra:BuildActiveDisplayPayload(4, {
+        UpdatedAt = 3000,
+        UpdatedBy = "Viewer-Realm",
+    })
+    AssertError(
+        unauthorizedLegacyDisplay,
+        unauthorizedLegacyError,
+        "local-page-publish-not-authorized",
+        "unbound assistant display without explicit Legacy takeover"
+    )
+    local invalidLegacyUpsert, invalidLegacyError = AngryEra:PrepareActivePageUpsert(4, {
+        LegacyTakeover = "yes",
+        UpdatedAt = 3000,
+        UpdatedBy = "Viewer-Realm",
+    })
+    AssertError(
+        invalidLegacyUpsert,
+        invalidLegacyError,
+        "invalid-legacy-takeover-option",
+        "invalid Legacy takeover option"
+    )
+end
+canInitiateLegacyDisplay = true
 local proactiveDisplay, proactiveUpsert, proactivePreparation = AngryEra:BuildActiveDisplayPayload(4, {
+    LegacyTakeover = true,
     UpdatedAt = 3000,
     UpdatedBy = "Viewer-Realm",
 })
@@ -858,6 +889,8 @@ AssertEqual(
     "remote-owned preparation retains authoritative parent instead of private CategoryId"
 )
 AssertEqual(proactiveUpsert.Page.Order, 2, "remote-owned preparation retains authoritative wire order")
+canInitiateLegacyDisplay = false
+localPublish.pageUpsert = true
 AssertEqual(
     proactiveUpsert.AncestorVariableLayers[1].Vars,
     "tie=b",

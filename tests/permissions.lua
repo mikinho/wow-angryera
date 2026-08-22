@@ -10,6 +10,8 @@ local displayRequestCalls = 0
 local versionQueryCalls = 0
 local activeDisplayReference
 local delegatedControl
+local leaderAddonStatus = "present"
+local protocolDisplayAuthority
 local reconcileCalls = {}
 local reconcileClearsControl = false
 
@@ -88,6 +90,23 @@ function AngryEra:GetProtocolSession()
         InstallationId = "ae3i:1:2:3:4",
         SessionId = "controller-session",
     }
+end
+
+function AngryEra:GetProtocolLeaderAddonStatus()
+    return {
+        Status = leaderAddonStatus,
+    }
+end
+
+function AngryEra:GetProtocolDisplayAuthority()
+    if type(protocolDisplayAuthority) ~= "table" then
+        return nil
+    end
+    local copy = {}
+    for key, value in pairs(protocolDisplayAuthority) do
+        copy[key] = value
+    end
+    return copy
 end
 
 function AngryEra:IsLocallyOwned(entity)
@@ -407,6 +426,151 @@ assert(not AngryEra:CanLocalPlayerPublish("display"), "A local assistant must no
 assert(AngryEra:CanLocalPlayerOutput(), "A local raid assistant should retain group-chat output authority")
 assert(not AngryEra:CanLocalPlayerPublish("delete"), "A local assistant should not publish destructive changes")
 
+-- Automatic Legacy is volatile and raid-only. It permits every live raid
+-- assistant to initiate a display, while standalone page commits remain bound
+-- to the exact assistant installation/session that most recently published a
+-- Legacy display.
+SetRoster({
+    { name = "PugLeader-Realm", rank = 2 },
+    { name = "Officer-Realm", rank = 1 },
+    { name = "OrdinaryAssist-Realm", rank = 1 },
+    { name = "OrdinaryMember-Realm", rank = 0 },
+})
+leaderAddonStatus = "missing"
+config.receiveMode = "standard"
+assert(AngryEra:IsLegacyRaidModeActive(), "Automatic should enter Legacy after leader discovery reports missing")
+assert(AngryEra:CanInitiateLegacyDisplay(), "A current raid assistant should initiate a Legacy display")
+assert(
+    AngryEra:CanReceiveFrom("OrdinaryAssist-Realm", "display"),
+    "Legacy should accept a display from any current raid assistant"
+)
+assert(
+    AngryEra:CanReceiveFrom("OrdinaryAssist-Realm", "changeProposal"),
+    "Legacy should accept an active-page proposal from any current raid assistant"
+)
+assert(
+    not AngryEra:CanReceiveFrom("OrdinaryAssist-Realm", "pageUpsert"),
+    "Legacy must not accept an unbound assistant page commit"
+)
+assert(AngryEra:CanLocalPlayerPublish("display"), "Any local raid assistant should initiate Legacy Send")
+assert(
+    not AngryEra:CanLocalPlayerPublish("pageUpsert"),
+    "An eligible but unbound assistant must not publish standalone page commits"
+)
+assert(not AngryEra:CanLocalPlayerPublish("delete"), "Legacy must not widen destructive permissions")
+assert(
+    not AngryEra:CanLocalPlayerApplyRaidLayout(),
+    "Legacy page authority must not grant an ordinary assistant raid-layout authority"
+)
+
+protocolDisplayAuthority = {
+    LegacyAuthority = true,
+    Sender = "Officer-Realm",
+    SenderInstallationId = "ae3i:1:2:3:4",
+    SenderSessionId = "controller-session",
+}
+assert(AngryEra:IsLocalAngryEraAuthority(), "The exact bound Legacy publisher should become local authority")
+assert(AngryEra:CanLocalPlayerPublish("pageUpsert"), "The bound Legacy publisher should commit page revisions")
+assert(AngryEra:CanLocalPlayerPublish("changeResult"), "The bound Legacy publisher should return edit results")
+local legacyRemotePage = {
+    Id = 401,
+    SyncId = "legacy-remote-page",
+    Revision = 7,
+    RevisionId = "fcs32:41414141",
+    LocallyOwned = false,
+    Contents = "Legacy",
+}
+AngryAssign_State = {
+    displayed = nil,
+}
+activeDisplayReference = {
+    SyncId = legacyRemotePage.SyncId,
+    Revision = legacyRemotePage.Revision,
+    RevisionId = legacyRemotePage.RevisionId,
+    ContextRevisionId = "fcs32:42424242",
+}
+assert(
+    not AngryEra:CanEditEntityLocally(legacyRemotePage),
+    "A bound Legacy assistant must not edit a cached background remote page"
+)
+assert(
+    not AngryEra:CanLocalPlayerPublishPage(legacyRemotePage),
+    "A bound Legacy assistant must not publish a cached background page"
+)
+AngryAssign_State.displayed = legacyRemotePage.Id
+assert(
+    AngryEra:CanEditEntityLocally(legacyRemotePage) and AngryEra:CanLocalPlayerPublishPage(legacyRemotePage),
+    "A bound Legacy assistant should edit and publish the exact active page"
+)
+AngryAssign_State = nil
+activeDisplayReference = nil
+assert(
+    not AngryEra:CanLocalPlayerPublish("delete")
+        and not AngryEra:CanLocalPlayerPublish("manifest")
+        and not AngryEra:CanLocalPlayerPublish("categoryUpsert")
+        and not AngryEra:CanLocalPlayerPublish("reorder"),
+    "Legacy publisher binding must not widen assistant authority beyond page transport"
+)
+assert(
+    AngryEra:CanReceiveFrom("Officer-Realm", "pageUpsert"),
+    "Followers should accept page commits from the bound Legacy publisher"
+)
+assert(
+    not AngryEra:CanReceiveFrom("Officer-Realm", "categoryUpsert")
+        and not AngryEra:CanReceiveFrom("Officer-Realm", "reorder"),
+    "Legacy should keep even otherwise qualified assistants on the page-only surface"
+)
+
+protocolDisplayAuthority = {
+    LegacyAuthority = true,
+    Sender = "OrdinaryAssist-Realm",
+    SenderInstallationId = "ae3i:9:8:7:6",
+    SenderSessionId = "other-assistant-session",
+}
+assert(not AngryEra:IsLocalAngryEraAuthority(), "A different bound assistant should displace local Legacy authority")
+assert(
+    AngryEra:GetAngryEraAuthority() == "OrdinaryAssist-Realm",
+    "Legacy authority lookup should return the exact bound assistant"
+)
+assert(
+    not AngryEra:CanLocalPlayerPublish("pageUpsert") and AngryEra:CanLocalPlayerPublish("changeProposal"),
+    "A nonpublisher assistant should propose edits instead of racing a direct page commit"
+)
+assert(
+    AngryEra:CanReceiveFrom("OrdinaryAssist-Realm", "pageUpsert")
+        and not AngryEra:CanReceiveFrom("Officer-Realm", "pageUpsert"),
+    "Only the current Legacy publisher should pass page-commit authorization"
+)
+
+leaderAddonStatus = "present"
+protocolDisplayAuthority = nil
+config.receiveMode = "legacy"
+assert(AngryEra:IsLegacyRaidModeActive(), "The explicit Legacy mode should not wait for missing-leader discovery")
+assert(
+    not AngryEra:CanLocalPlayerPublish("controlRequest")
+        and not AngryEra:CanReceiveFrom("OrdinaryAssist-Realm", "controlRequest"),
+    "Forced Legacy must not establish a competing delegated-control lease"
+)
+config.receiveMode = "leaderOnly"
+leaderAddonStatus = "missing"
+assert(not AngryEra:IsLegacyRaidModeActive(), "Leader-only mode must never fall back to Legacy")
+config.receiveMode = "ignoreShared"
+assert(not AngryEra:IsLegacyRaidModeActive(), "Ignore Shared must never fall back to Legacy")
+config.receiveMode = "legacy"
+SetRoster({
+    { name = "PartyLeader-Realm", rank = 2 },
+    { name = "Officer-Realm", rank = 0 },
+}, false)
+assert(not AngryEra:IsLegacyRaidModeActive(), "Parties must remain leader-only even when Legacy is configured")
+
+SetRoster({
+    { name = "PugLeader-Realm", rank = 2 },
+    { name = "Officer-Realm", rank = 1 },
+    { name = "OrdinaryAssist-Realm", rank = 1 },
+})
+config.receiveMode = "standard"
+leaderAddonStatus = "present"
+
 delegatedControl = {
     Controller = "Officer-Realm",
     Leader = "PugLeader-Realm",
@@ -414,6 +578,9 @@ delegatedControl = {
     ControllerSessionId = "controller-session",
     GrantId = "ae3i:5:6:7:8:leader-session:1",
 }
+config.receiveMode = "legacy"
+assert(not AngryEra:IsLegacyRaidModeActive(), "A delegated-control lease must suppress forced Legacy mode")
+config.receiveMode = "standard"
 assert(AngryEra:IsDelegatedRaidController("Officer"), "the granted assistant should be the delegated controller")
 assert(
     AngryEra:GetAngryEraAuthority() == "Officer-Realm",

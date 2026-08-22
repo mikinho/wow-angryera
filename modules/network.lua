@@ -1149,6 +1149,18 @@ function AngryEra:RetryDisplayRequest(generation)
         return false, "shared-display-disabled"
     end
 
+    if target and record.Target and not SamePlayer(target, record.Target) then
+        -- Missing-addon evidence is leader-tenure specific. A replacement
+        -- leader receives the full bounded discovery budget instead of
+        -- inheriting the predecessor's nearly exhausted watchdog.
+        record.Attempts = 0
+    end
+    if target then
+        -- Commit the observed tenure even when transport fails. Otherwise a
+        -- failed send to a replacement leader would reset Attempts on every
+        -- callback and turn the bounded watchdog into an infinite retry loop.
+        record.Target = target
+    end
     record.Attempts = record.Attempts + 1
     local sent
     local result
@@ -1156,7 +1168,6 @@ function AngryEra:RetryDisplayRequest(generation)
         sent, result = self:SendProtocolDisplayRequest(target)
         if sent then
             record.MessageId = result
-            record.Target = target
         end
     else
         sent, result = false, "raid-controller-unavailable"
@@ -1167,6 +1178,14 @@ function AngryEra:RetryDisplayRequest(generation)
         return true, result
     end
     if scheduleStatus == "exhausted" then
+        local markedMissing = false
+        if type(self.MarkProtocolLeaderAddonUnavailable) == "function" then
+            local marked, changed = pcall(self.MarkProtocolLeaderAddonUnavailable, self, record.Target)
+            markedMissing = marked and changed == true
+        end
+        if markedMissing and type(self.SendProtocolLegacyDisplayRequest) == "function" then
+            pcall(self.SendProtocolLegacyDisplayRequest, self)
+        end
         return sent, result or scheduleStatus
     end
     return sent, result
@@ -1433,13 +1452,21 @@ function AngryEra:SendDisplayPageMessage(generation)
     return true, result
 end
 
+local function CanPublishPageId(self, id)
+    if type(self.CanLocalPlayerPublishPage) == "function" then
+        local checked, allowed = pcall(self.CanLocalPlayerPublishPage, self, AngryAssign_Pages[id])
+        return checked and allowed == true
+    end
+    return self:CanLocalPlayerPublish("pageUpsert")
+end
+
 --- Sends a canonical PAGE_UPSERT with per-page throttling.
 -- @tparam number id Local page id.
 -- @tparam[opt=false] boolean force Bypass the publication delay.
 -- @treturn boolean sentOrScheduled
 -- @treturn table|string|nil payloadOrStatus
 function AngryEra:SendPage(id, force)
-    if not self:CanLocalPlayerPublish("pageUpsert") then
+    if not CanPublishPageId(self, id) then
         return false, "unauthorized"
     end
 
@@ -1463,7 +1490,7 @@ end
 -- @treturn table|string payloadOrError
 function AngryEra:SendPageMessage(id)
     pageTimerId[id] = nil
-    if not self:CanLocalPlayerPublish("pageUpsert") then
+    if not CanPublishPageId(self, id) then
         return false, "unauthorized"
     end
     if not AngryAssign_Pages[id] then
@@ -1488,13 +1515,26 @@ local function DisplaySelectionMatchesActive(self, prepared)
     return queried and reference == nil
 end
 
-local function PrepareDisplaySelection(self, id)
+local function PrepareDisplaySelection(self, id, requestLegacyTakeover)
     local debugEnabled = IsDebugEnabled(self)
     if debugEnabled then
         Trace(self, "display-select", "id=%s", tostring(id))
     end
     if not self:CanLocalPlayerPublish("display") then
         return nil, "unauthorized"
+    end
+
+    local legacyMode = type(self.IsLegacyRaidModeActive) == "function" and self:IsLegacyRaidModeActive() == true
+    local legacyTakeover = false
+    if requestLegacyTakeover == true and legacyMode and type(self.CanInitiateLegacyDisplay) == "function" then
+        local checked, allowed = pcall(self.CanInitiateLegacyDisplay, self)
+        legacyTakeover = checked and allowed == true
+    end
+    if legacyMode and not legacyTakeover then
+        local checked, isAuthority = pcall(self.IsLocalAngryEraAuthority, self)
+        if not checked or isAuthority ~= true then
+            return nil, "unauthorized"
+        end
     end
 
     if
@@ -1504,7 +1544,7 @@ local function PrepareDisplaySelection(self, id)
     then
         return nil, "active-page-runtime-unavailable"
     end
-    if id ~= nil and not self:CanLocalPlayerPublish("pageUpsert") then
+    if id ~= nil and not self:CanLocalPlayerPublish("pageUpsert") and not legacyTakeover then
         return nil, "unauthorized"
     end
 
@@ -1513,6 +1553,7 @@ local function PrepareDisplaySelection(self, id)
         return nil, "invalid-local-author"
     end
     local displayPayload, pagePayloadOrError = self:BuildActiveDisplayPayload(id, {
+        LegacyTakeover = legacyTakeover,
         UpdatedAt = time(),
         UpdatedBy = author,
     })
@@ -1530,20 +1571,40 @@ local function PrepareDisplaySelection(self, id)
     if activated ~= true then
         return nil, activationError or "active-display-activation-failed"
     end
+    if type(self.ObserveProtocolLocalDisplaySelection) == "function" then
+        self:ObserveProtocolLocalDisplaySelection({
+            LegacyAuthority = legacyMode,
+        })
+    end
     return {
         Debug = debugEnabled,
         DisplayPayload = displayPayload,
         Id = id,
+        LegacyTakeover = legacyTakeover,
         PagePayload = pagePayload,
     }
 end
 
 local function PublishPreparedDisplay(self, prepared, pageDelay)
+    local legacyMode = type(self.IsLegacyRaidModeActive) == "function" and self:IsLegacyRaidModeActive() == true
+    local legacyTakeover = prepared and prepared.LegacyTakeover == true
+    local takeoverAllowed = false
+    if legacyTakeover and legacyMode and type(self.CanInitiateLegacyDisplay) == "function" then
+        local checked, allowed = pcall(self.CanInitiateLegacyDisplay, self)
+        takeoverAllowed = checked and allowed == true
+    end
+    local legacyPublisherCurrent = true
+    if legacyMode and not legacyTakeover then
+        local checked, isAuthority = pcall(self.IsLocalAngryEraAuthority, self)
+        legacyPublisherCurrent = checked and isAuthority == true
+    end
     if
         type(prepared) ~= "table"
         or type(prepared.DisplayPayload) ~= "table"
         or not self:CanLocalPlayerPublish("display")
-        or (prepared.PagePayload ~= nil and not self:CanLocalPlayerPublish("pageUpsert"))
+        or (legacyTakeover and not takeoverAllowed)
+        or not legacyPublisherCurrent
+        or (prepared.PagePayload ~= nil and not self:CanLocalPlayerPublish("pageUpsert") and not takeoverAllowed)
     then
         CancelPendingDisplayPage(self, "unauthorized")
         return false, "unauthorized"
@@ -1578,7 +1639,9 @@ local function PublishPreparedDisplay(self, prepared, pageDelay)
         CancelPendingDisplayPage(self, "display-cleared")
     end
 
-    local sent, result = self:SendProtocolDisplay(displayPayload)
+    local sent, result = self:SendProtocolDisplay(displayPayload, {
+        LegacyAuthority = legacyMode,
+    })
     if sent then
         if prepared.Debug then
             Trace(
@@ -1656,15 +1719,16 @@ end
 -- trailing-edge control timer. Forced calls publish immediately.
 -- @tparam[opt] number id Local page id, or nil to clear the shared display.
 -- @tparam[opt=false] boolean force Bypass interactive control coalescing.
+-- @tparam[opt=false] boolean legacyTakeover Allow an eligible raid assistant to become the legacy publisher.
 -- @treturn boolean sentOrScheduled
 -- @treturn string|nil messageIdOrStatus
 -- @treturn boolean activatedLocally Whether the exact local display state committed.
-function AngryEra:SendDisplay(id, force)
+function AngryEra:SendDisplay(id, force, legacyTakeover)
     if force then
-        return self:SendDisplayMessage(id)
+        return self:SendDisplayMessage(id, legacyTakeover)
     end
 
-    local prepared, preparationError = PrepareDisplaySelection(self, id)
+    local prepared, preparationError = PrepareDisplaySelection(self, id, legacyTakeover)
     if not prepared then
         return false, preparationError, false
     end
@@ -1680,12 +1744,13 @@ end
 --- Immediately prepares, activates, and publishes DISPLAY control.
 -- A new tuple retains the page-only debounce for forced revision publication.
 -- @tparam[opt] number id Local page id, or nil to clear the shared display.
+-- @tparam[opt=false] boolean legacyTakeover Allow an eligible raid assistant to become the legacy publisher.
 -- @treturn boolean sent
 -- @treturn string|nil messageIdOrError
 -- @treturn boolean activatedLocally Whether the exact local display state committed.
-function AngryEra:SendDisplayMessage(id)
+function AngryEra:SendDisplayMessage(id, legacyTakeover)
     CancelPendingDisplayControl(self, "forced")
-    local prepared, preparationError = PrepareDisplaySelection(self, id)
+    local prepared, preparationError = PrepareDisplaySelection(self, id, legacyTakeover)
     if not prepared then
         return false, preparationError, false
     end
@@ -1712,6 +1777,13 @@ function AngryEra:SendRequestDisplay(suppressWatchdog)
         target = self:GetRaidLeader(true)
     end
     if not target then
+        local legacyMode = type(self.IsLegacyRaidModeActive) == "function" and self:IsLegacyRaidModeActive() == true
+        if legacyMode and type(self.SendProtocolLegacyDisplayRequest) == "function" then
+            if suppressWatchdog ~= true then
+                self:CancelDisplayRequestWatchdog()
+            end
+            return self:SendProtocolLegacyDisplayRequest()
+        end
         if suppressWatchdog ~= true then
             self:CancelDisplayRequestWatchdog()
         end

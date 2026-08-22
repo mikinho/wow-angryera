@@ -371,8 +371,16 @@ local displayUpdatesBeforeSharedProposal = updateDisplayCalls
 local historyBeforeSharedProposal = sharedPage.History
 local updatedBeforeSharedProposal = sharedPage.Updated
 local updateIdBeforeSharedProposal = sharedPage.UpdateId
+-- A Legacy nonpublisher is eligible to take over with Send, but it must not
+-- use that display eligibility to race the current publisher's page revision.
+-- Its exact active-page Save remains a serialized proposal.
+canPublishDisplay = true
+local displaysBeforeLegacyNonpublisherEdit = #sentDisplays
 local saved, saveResult, proposed = AngryEra:UpdateContents(60, "  Tank: Assistant  ")
-assert(saved and saveResult == "change-proposal-message" and proposed, "shared content should submit a proposal")
+assert(
+    saved and saveResult == "change-proposal-message" and proposed,
+    "a Legacy-eligible nonpublisher should submit its shared edit as a proposal"
+)
 assert(#submittedSharedPageProposals == 1, "shared content should submit exactly one desired-state proposal")
 local contentProposal = submittedSharedPageProposals[1]
 assert(
@@ -401,6 +409,11 @@ assert(
     "proposal submission must leave the canonical shared page and its history metadata unchanged"
 )
 assert(sentPageId == nil, "the model proposal path must not publish a direct PAGE_UPSERT")
+assert(
+    #sentDisplays == displaysBeforeLegacyNonpublisherEdit,
+    "a Legacy nonpublisher edit must not rotate authority without an explicit Send"
+)
+canPublishDisplay = false
 assert(
     updateSelectedCalls == selectedUpdatesBeforeSharedProposal
         and updateTreeCalls == treeUpdatesBeforeSharedProposal
@@ -444,6 +457,8 @@ assert(
     AngryEra:GetSharedPageChangeDraft(60).Desired.Contents == "Tank: Assistant",
     "shared editor drafts should be returned as detached values"
 )
+-- This is also the permission shape of the exact bound Legacy publisher: it
+-- mutates and publishes directly instead of proposing back to itself.
 canPublishPageUpsert = true
 assert(
     AngryEra:GetSharedPageChangeDraft(60).Desired.Contents == "Tank: Assistant",
@@ -612,7 +627,7 @@ sentPageId = nil
 saved, saveResult, proposed = AngryEra:UpdateContents(60, "Leader background canonical edit")
 assert(
     saved and saveResult == nil and not proposed,
-    "the canonical leader should retain background remote-page editing"
+    "the current canonical publisher should retain background remote-page editing"
 )
 assert(sharedPage.Contents == "Leader background canonical edit", "leader background edit should mutate canonically")
 assert(sentPageId == 60, "leader background edits should publish through PAGE_UPSERT")

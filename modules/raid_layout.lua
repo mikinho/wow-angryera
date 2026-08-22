@@ -328,7 +328,22 @@ local function IsLocalRaidController(self)
         return false
     end
     local called, isAuthority = pcall(self.IsLocalAngryEraAuthority, self)
-    return called and isAuthority == true
+    if not called or isAuthority ~= true then
+        return false
+    end
+    if type(self.IsProtocolDisplayedSnapshotCanonical) == "function" then
+        local provenanceCalled, canonical = pcall(self.IsProtocolDisplayedSnapshotCanonical, self)
+        if provenanceCalled and canonical ~= true then
+            return false
+        end
+    end
+    if type(self.IsLegacyRaidModeActive) == "function" and self:IsLegacyRaidModeActive() == true then
+        local player = type(helpers.PlayerFullName) == "function" and helpers.PlayerFullName() or nil
+        if type(self.GetGroupRole) == "function" and self:GetGroupRole(player) == "assistant" then
+            return false
+        end
+    end
+    return true
 end
 
 local function RequestStillAuthorized(self, request)

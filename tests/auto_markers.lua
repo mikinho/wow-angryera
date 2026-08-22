@@ -39,6 +39,7 @@ local inGroup = true
 local isLeader = true
 local isAssistant = false
 local isAngryEraAuthority = true
+local legacyMode = false
 
 _G.IsInRaid = function()
     return inRaid
@@ -139,6 +140,12 @@ local AngryEra = {
 function AngryEra:IsLocalAngryEraAuthority()
     return isAngryEraAuthority
 end
+function AngryEra:IsLegacyRaidModeActive()
+    return legacyMode
+end
+function AngryEra:IsPlayerRaidLeader()
+    return isLeader
+end
 local app = {
     AngryEra = AngryEra,
 }
@@ -154,6 +161,7 @@ local function Reset()
     isLeader = true
     isAssistant = false
     isAngryEraAuthority = true
+    legacyMode = false
     inRaid = true
     inGroup = true
     AngryEra_ApplyAutoMarkers(nil, nil)
@@ -602,5 +610,15 @@ assert(
     #assignments == 1 and assignments[1].unit == "raid1" and assignments[1].index == 0,
     "the displayed-note entry point should clear its stale owned marker"
 )
+
+Reset()
+legacyMode = true
+isLeader = false
+isAssistant = true
+function AngryEra:GetDisplayedMeta()
+    return { SQUARE = "Zessy" }
+end
+applied = AngryEra:ApplyDisplayedNoteMarkers()
+assert(applied == 0 and #assignments == 0, "a Legacy assistant publisher must not run automatic markers")
 
 print("Auto marker tests passed.")
