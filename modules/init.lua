@@ -1165,6 +1165,9 @@ end
 -- libraries also perform their normal event/comm/timer teardown.
 function AngryEra:OnDisable()
     self:CancelProtocolLeadershipRosterReconcile()
+    if type(self.CancelChatOutput) == "function" then
+        self:CancelChatOutput()
+    end
     ResetRaidAutomationWarnings(self)
     if type(self.ResetGroupLayoutApplyState) == "function" then
         self:ResetGroupLayoutApplyState()
@@ -1215,6 +1218,9 @@ function AngryEra:OnDisable()
 end
 
 function AngryEra:PARTY_LEADER_CHANGED()
+    if type(self.CancelChatOutput) == "function" then
+        self:CancelChatOutput()
+    end
     if type(self.CancelPendingGroupLayoutApply) == "function" then
         self:CancelPendingGroupLayoutApply()
     end
@@ -1267,6 +1273,9 @@ function AngryEra:PARTY_LEADER_CHANGED()
 end
 
 function AngryEra:GROUP_JOINED(_, _category, partyGUID)
+    if type(self.CancelChatOutput) == "function" then
+        self:CancelChatOutput()
+    end
     local preserveLeadershipReconcile = self._leadershipRosterReconcilePending == true
     local preservedLeadershipReconcileAttempts = self._leadershipRosterReconcileAttempts or 0
     self:CancelProtocolLeadershipRosterReconcile()
@@ -1459,6 +1468,9 @@ end
 
 function AngryEra:GROUP_ROSTER_UPDATE()
     self:PermissionsUpdated()
+    if type(self.CancelChatOutput) == "function" then
+        self:CancelChatOutput()
+    end
     local reconcileLeadership = self._leadershipRosterReconcilePending == true
     if not (IsInRaid() or IsInGroup()) then
         self:CancelProtocolLeadershipRosterReconcile()
@@ -1563,7 +1575,10 @@ function AngryEra:GuildDisplayRefresh()
     self:UpdateDisplayed()
 end
 
-function AngryEra:GUILD_ROSTER_UPDATE(_, canRequestRosterUpdate)
+--- Refreshes guild-derived permissions, colors, and displayed highlighting.
+-- @tparam string _event Blizzard event name (unused).
+-- @tparam boolean canRequestRosterUpdate Whether Classic permits another roster request.
+function AngryEra:GUILD_ROSTER_UPDATE(_event, canRequestRosterUpdate)
     self:ResetOfficerRank()
     self:PermissionsUpdated()
     self:UpdateGuildColors()

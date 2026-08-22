@@ -39,6 +39,7 @@ local pinMigrationForces = {}
 local treeUpdateCount = 0
 local raidControlRequests = 0
 local raidControlReclaims = 0
+local chatOutputCancelCount = 0
 
 local function Record(name, value)
     calls[#calls + 1] = {
@@ -94,6 +95,10 @@ local app = {
 
 assert(loadfile("modules/debug.lua"))("AngryEra", app)
 assert(loadfile("modules/init.lua"))("AngryEra", app)
+
+function AngryEra:CancelChatOutput()
+    chatOutputCancelCount = chatOutputCancelCount + 1
+end
 
 function AngryEra:ResetOfficerRank()
     Record("reset-officer-rank")
@@ -761,7 +766,9 @@ assert(
 
 calls = {}
 AngryEra._protocolStarted = true
+local chatCancelsBeforeGroupJoin = chatOutputCancelCount
 AngryEra:GROUP_JOINED(nil, nil, "raid-guid-one")
+assert(chatOutputCancelCount == chatCancelsBeforeGroupJoin + 1, "a group boundary must cancel paced chat output")
 assert(layoutApplyResetCount == 2, "a group boundary should discard layout work from the prior group")
 assert(raidAssignmentResetCount == 2, "a group boundary should discard assignment work from the prior group")
 assert(
@@ -863,7 +870,12 @@ assert(
 
 calls = {}
 local retriesBeforeRosterUpdate = raidAssignmentRetryCount
+local chatCancelsBeforeRosterUpdate = chatOutputCancelCount
 AngryEra:GROUP_ROSTER_UPDATE()
+assert(
+    chatOutputCancelCount == chatCancelsBeforeRosterUpdate + 1,
+    "a roster boundary must cancel chat output authorized against the prior roster"
+)
 local markerRetryCount = 0
 for _, call in ipairs(calls) do
     if call.Name == "retry-displayed-markers" then
@@ -891,7 +903,12 @@ assert(#calls == 0, "routine roster changes within the same raid should not repe
 calls = {}
 local rotationsBeforeSettledPromotion = tenureRotationCount
 local retriesBeforeLeaderChange = raidAssignmentRetryCount
+local chatCancelsBeforeLeaderChange = chatOutputCancelCount
 AngryEra:PARTY_LEADER_CHANGED()
+assert(
+    chatOutputCancelCount == chatCancelsBeforeLeaderChange + 1,
+    "a leadership boundary must cancel chat output authorized under the prior leader"
+)
 assert(layoutApplyCancelCount == 1, "a leader change should cancel layout work authorized under the old leader")
 assert(
     raidAssignmentRetryCount == retriesBeforeLeaderChange + 1,
@@ -1471,8 +1488,10 @@ end
 do
     calls = {}
     local createCountBeforeCycles = CountCalls("create-display")
+    local chatCancelsBeforeDisable = chatOutputCancelCount
     AngryEra:OnDisable()
     assert(not AngryEra._protocolStarted, "disable should retire the active transport flag")
+    assert(chatOutputCancelCount == chatCancelsBeforeDisable + 1, "disable must cancel paced chat output")
     assert(
         CountCalls("destroy-display") == 1
             and CountCalls("close-import-export") == 1

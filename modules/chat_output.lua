@@ -44,20 +44,238 @@ function AngryEra_OutputDisplayed()
     return AngryEra:OutputDisplayed()
 end
 
-local SanitizeUntrustedChatText
+local CHAT_OUTPUT_MODE = "chat"
+local EXPORT_OUTPUT_MODE = "export"
+local MAX_CHAT_MESSAGE_BYTES = 255
+local MAX_CHAT_OUTPUT_MESSAGES = 100
+local MAX_CHAT_PREPROCESS_BYTES = 32 * 1024
+local MAX_CHAT_RENDERED_LINES = MAX_CHAT_PREPROCESS_BYTES + 1
+local DisplayOutputLimits = AngryEra.utils.display and AngryEra.utils.display.Limits or {}
+local MAX_OUTPUT_RENDERED_BYTES = DisplayOutputLimits.RenderedBytes or 64 * 1024
+local MAX_OUTPUT_RENDERED_LINES = DisplayOutputLimits.RenderedLines or 512
+local OUTPUT_TRUNCATION_MARKER = "[AngryEra: output truncated]"
 
-local function ResolveChatOutputTag(self, page, tagContent, preserveRaidTargetTags)
+local NamedColorEscapeMaximumBytes = 0
+for colorEscape in pairs(ColorTable) do
+    NamedColorEscapeMaximumBytes = math.max(NamedColorEscapeMaximumBytes, #colorEscape)
+end
+
+local function IsAsciiHexByte(byte)
+    return byte ~= nil and (byte >= 48 and byte <= 57 or byte >= 65 and byte <= 70 or byte >= 97 and byte <= 102)
+end
+
+local function IsAsciiWordByte(byte)
+    return byte ~= nil and (byte >= 48 and byte <= 57 or byte >= 65 and byte <= 90 or byte >= 97 and byte <= 122)
+end
+
+local function IsUtf8ContinuationByte(byte)
+    return byte ~= nil and byte >= 128 and byte < 192
+end
+
+local function Utf8SafePrefix(text, byteLimit)
+    local cut = math.min(#text, math.max(0, byteLimit))
+    while cut > 0 and IsUtf8ContinuationByte(text:byte(cut + 1)) do
+        cut = cut - 1
+    end
+    return text:sub(1, cut)
+end
+
+local function LimitOutputText(text, byteLimit, lineLimit)
+    local allowedLength = math.min(#text, math.max(0, byteLimit))
+    local maximumLineBreaks = math.max(0, lineLimit - 1)
+    local lineBreakCount = 0
+    local searchFrom = 1
+    while searchFrom <= allowedLength do
+        local newline = text:find("\n", searchFrom, true)
+        if not newline or newline > allowedLength then
+            break
+        end
+        if lineBreakCount >= maximumLineBreaks then
+            allowedLength = newline - 1
+            break
+        end
+        lineBreakCount = lineBreakCount + 1
+        searchFrom = newline + 1
+    end
+    return Utf8SafePrefix(text, allowedLength)
+end
+
+--- Returns the byte length of one valid RFC 3629 UTF-8 sequence.
+-- Invalid, truncated, overlong, surrogate, and out-of-range sequences return
+-- nil so the chat sanitizer can discard them before reaching Blizzard APIs.
+local function ValidUtf8SequenceBytes(text, index)
+    local first = text:byte(index)
+    if not first then
+        return nil
+    end
+    if first < 128 then
+        return 1
+    end
+
+    local second = text:byte(index + 1)
+    if first >= 194 and first <= 223 and IsUtf8ContinuationByte(second) then
+        return 2
+    end
+
+    local third = text:byte(index + 2)
+    if first == 224 then
+        return second and second >= 160 and second <= 191 and IsUtf8ContinuationByte(third) and 3 or nil
+    end
+    if first >= 225 and first <= 236 or first >= 238 and first <= 239 then
+        return IsUtf8ContinuationByte(second) and IsUtf8ContinuationByte(third) and 3 or nil
+    end
+    if first == 237 then
+        return second and second >= 128 and second <= 159 and IsUtf8ContinuationByte(third) and 3 or nil
+    end
+
+    local fourth = text:byte(index + 3)
+    if first == 240 then
+        return second
+                and second >= 144
+                and second <= 191
+                and IsUtf8ContinuationByte(third)
+                and IsUtf8ContinuationByte(fourth)
+                and 4
+            or nil
+    end
+    if first >= 241 and first <= 243 then
+        return IsUtf8ContinuationByte(second) and IsUtf8ContinuationByte(third) and IsUtf8ContinuationByte(fourth) and 4
+            or nil
+    end
+    if first == 244 then
+        return second
+                and second >= 128
+                and second <= 143
+                and IsUtf8ContinuationByte(third)
+                and IsUtf8ContinuationByte(fourth)
+                and 4
+            or nil
+    end
+    return nil
+end
+
+local function NamedColorEscapeBytes(text, index)
+    local maximumLast = math.min(#text, index + NamedColorEscapeMaximumBytes - 1)
+    local candidateLast = index + 1
+    while candidateLast < maximumLast and IsAsciiWordByte(text:byte(candidateLast + 1)) do
+        candidateLast = candidateLast + 1
+    end
+    local candidate = text:sub(index, candidateLast):lower()
+    for length = #candidate, 3, -1 do
+        if ColorTable[candidate:sub(1, length)] then
+            return length
+        end
+    end
+    return nil
+end
+
+--- Sanitizes untrusted text in one forward pass before chat tag resolution.
+-- Complete pasted hyperlinks retain only their visible label; textures and
+-- atlases are dropped. CRLF and CR normalize to LF, unsafe controls and invalid
+-- UTF-8 are discarded, and every remaining pipe is removed. Plain searches
+-- consume complete escape ranges once, so malformed openers cannot cause
+-- repeated suffix scans.
+local function SanitizeUntrustedChatText(text, preserveHyperlinkLabels)
+    if type(text) ~= "string" or text == "" then
+        return ""
+    end
+
+    local pieces = {}
+    local cursor = 1
+    local runStart = 1
+    local textBytes = #text
+
+    local function FlushRun(last)
+        if last >= runStart then
+            pieces[#pieces + 1] = text:sub(runStart, last)
+        end
+    end
+
+    while cursor <= textBytes do
+        local byte = text:byte(cursor)
+        if byte == 124 then
+            FlushRun(cursor - 1)
+            local escapeType = text:sub(cursor + 1, cursor + 1)
+            if escapeType == "H" and preserveHyperlinkLabels ~= false then
+                local openLabel = text:find("|h", cursor + 2, true)
+                local closeLabel = openLabel and text:find("|h", openLabel + 2, true) or nil
+                if not closeLabel then
+                    pieces[#pieces + 1] = SanitizeUntrustedChatText(text:sub(cursor), false)
+                    cursor = textBytes + 1
+                else
+                    local label = text:sub(openLabel + 2, closeLabel - 1)
+                    pieces[#pieces + 1] = SanitizeUntrustedChatText(label, false)
+                    cursor = closeLabel + 2
+                end
+            elseif escapeType == "T" or escapeType == "A" then
+                local terminator = escapeType == "T" and "|t" or "|a"
+                local closeEscape = text:find(terminator, cursor + 2, true)
+                cursor = closeEscape and closeEscape + 2 or textBytes + 1
+            elseif escapeType == "c" then
+                local colorBytes
+                local exactHexColor = true
+                for offset = 2, 9 do
+                    if not IsAsciiHexByte(text:byte(cursor + offset)) then
+                        exactHexColor = false
+                        break
+                    end
+                end
+                if exactHexColor then
+                    colorBytes = 10
+                else
+                    colorBytes = NamedColorEscapeBytes(text, cursor)
+                end
+                cursor = cursor + (colorBytes or 1)
+            elseif escapeType == "r" then
+                cursor = cursor + 2
+            else
+                cursor = cursor + 1
+            end
+            runStart = cursor
+        elseif byte == 13 then
+            FlushRun(cursor - 1)
+            if text:byte(cursor + 1) == 10 then
+                cursor = cursor + 1
+            end
+            pieces[#pieces + 1] = "\n"
+            cursor = cursor + 1
+            runStart = cursor
+        elseif byte < 32 and byte ~= 10 or byte == 127 then
+            FlushRun(cursor - 1)
+            cursor = cursor + 1
+            runStart = cursor
+        elseif byte >= 128 then
+            local sequenceBytes = ValidUtf8SequenceBytes(text, cursor)
+            if sequenceBytes then
+                cursor = cursor + sequenceBytes
+            else
+                FlushRun(cursor - 1)
+                cursor = cursor + 1
+                runStart = cursor
+            end
+        else
+            cursor = cursor + 1
+        end
+    end
+    FlushRun(textBytes)
+    return table.concat(pieces)
+end
+
+local function ResolveChatOutputTag(self, page, tagContent, outputMode)
     local normalizedTag = tagContent:lower()
     local raidTargetTag = RaidTargetChatMap[normalizedTag]
     if raidTargetTag then
-        if preserveRaidTargetTags == true then
+        if outputMode == EXPORT_OUTPUT_MODE then
             return "{" .. tagContent .. "}"
         end
         return raidTargetTag
     end
 
     if normalizedTag == "page" then
-        return SanitizeUntrustedChatText(page.Name or "")
+        if outputMode == CHAT_OUTPUT_MODE then
+            return SanitizeUntrustedChatText(page.Name or "")
+        end
+        return page.Name or ""
     end
 
     local lowerTag = "{" .. normalizedTag .. "}"
@@ -108,64 +326,149 @@ local function ResolveChatOutputTag(self, page, tagContent, preserveRaidTargetTa
 end
 
 local function StripChatOutputColors(text)
-    return text:gsub("(|c%w+)", function(c)
-        local lowerC = c:lower()
-        if ColorTable[lowerC] then
-            return ""
-        end
-        for i = #c - 1, 3, -1 do
-            local sub = lowerC:sub(1, i)
-            if ColorTable[sub] then
-                return c:sub(i + 1)
+    return (
+        text:gsub("(|c%w+)", function(c)
+            local lowerC = c:lower()
+            if ColorTable[lowerC] then
+                return ""
             end
-        end
-        if lowerC:match("^|c%x%x%x%x%x%x%x%x") then
-            return c:sub(11)
-        end
-        if lowerC:match("^|c%x+$") then
-            return ""
-        end
-        return c
-    end):gsub("|r", "")
-end
-
---- Removes every UI escape sequence from untrusted page text.
--- Runs before tag resolution so trusted links added by tag handlers survive.
--- Pasted links keep their visible name, textures and atlases are dropped, and
--- any leftover pipe is removed entirely, because a malformed escape sequence
--- in outgoing chat can disconnect recipients.
-local function StripUiEscapes(text)
-    text = text:gsub("|H.-|h(.-)|h", "%1")
-    text = text:gsub("|T.-|t", "")
-    text = text:gsub("|A.-|a", "")
-    return (text:gsub("|", ""))
-end
-
-SanitizeUntrustedChatText = function(text)
-    return StripUiEscapes(StripChatOutputColors(text))
+            for i = #c - 1, 3, -1 do
+                local sub = lowerC:sub(1, i)
+                if ColorTable[sub] then
+                    return c:sub(i + 1)
+                end
+            end
+            if lowerC:match("^|c%x%x%x%x%x%x%x%x") then
+                return c:sub(11)
+            end
+            if lowerC:match("^|c%x+$") then
+                return ""
+            end
+            return c
+        end):gsub("|r", "")
+    )
 end
 
 local function RenderPageOutput(self, page, options)
     if not page then
-        return ""
+        return "", false
     end
 
     local ctx = self:GetTemplateContext()
-    local renderedText, _, _, renderedPage = self:RenderPageContent(page, ctx, {
+    local outputMode = options.Mode
+    local renderedText, _, renderError, renderedPage, _, _, renderTruncated = self:RenderPageContent(page, ctx, {
         UseActiveDisplayContext = options.UseActiveDisplayContext == true,
+        MaximumRenderedBytes = outputMode == CHAT_OUTPUT_MODE and MAX_CHAT_PREPROCESS_BYTES or nil,
+        MaximumRenderedLines = outputMode == CHAT_OUTPUT_MODE and MAX_CHAT_RENDERED_LINES or MAX_OUTPUT_RENDERED_LINES,
     })
-    local output = renderedText or page.Contents or ""
+    local preprocessingTruncated = renderTruncated == true or renderError == "rendered-output-too-large"
+    local output
+    if preprocessingTruncated then
+        output = type(renderedText) == "string" and renderedText or ""
+    else
+        output = renderedText or page.Contents or ""
+    end
     renderedPage = renderedPage or page
 
-    if options.SanitizeUiEscapes then
+    if outputMode == CHAT_OUTPUT_MODE then
+        if #output > MAX_CHAT_PREPROCESS_BYTES then
+            output = output:sub(1, MAX_CHAT_PREPROCESS_BYTES)
+            preprocessingTruncated = true
+        end
         output = SanitizeUntrustedChatText(output)
     end
 
-    output = output:gsub("{(.-)}", function(tagContent)
-        return ResolveChatOutputTag(self, renderedPage, tagContent, options.PreserveRaidTargetTags)
-    end)
+    local pieces = {}
+    local outputBytes = 0
+    local outputLineBreaks = 0
+    local outputByteLimit = outputMode == CHAT_OUTPUT_MODE and MAX_CHAT_PREPROCESS_BYTES or MAX_OUTPUT_RENDERED_BYTES
+    local outputLineLimit = outputMode == CHAT_OUTPUT_MODE and MAX_CHAT_RENDERED_LINES or MAX_OUTPUT_RENDERED_LINES
+    local maximumOutputLineBreaks = outputLineLimit - 1
+    local cursor = 1
+    local function AppendPiece(piece, atomic)
+        piece = StripChatOutputColors(tostring(piece))
+        if piece == "" then
+            return true
+        end
 
-    return StripChatOutputColors(output)
+        local remainingBytes = outputByteLimit - outputBytes
+        local allowedLength = math.min(#piece, math.max(0, remainingBytes))
+        local overflow = allowedLength < #piece
+        local addedLineBreaks = 0
+        local searchFrom = 1
+        while searchFrom <= allowedLength do
+            local newline = piece:find("\n", searchFrom, true)
+            if not newline or newline > allowedLength then
+                break
+            end
+            if outputLineBreaks + addedLineBreaks >= maximumOutputLineBreaks then
+                allowedLength = newline - 1
+                overflow = true
+                break
+            end
+            addedLineBreaks = addedLineBreaks + 1
+            searchFrom = newline + 1
+        end
+
+        if not overflow then
+            pieces[#pieces + 1] = piece
+            outputBytes = outputBytes + #piece
+            outputLineBreaks = outputLineBreaks + addedLineBreaks
+            return true
+        end
+
+        if not atomic and allowedLength > 0 then
+            local prefix = Utf8SafePrefix(piece, allowedLength)
+            if prefix ~= "" then
+                pieces[#pieces + 1] = prefix
+                outputBytes = outputBytes + #prefix
+                outputLineBreaks = outputLineBreaks + addedLineBreaks
+            end
+        end
+        preprocessingTruncated = true
+        return false
+    end
+
+    while cursor <= #output do
+        local tagFirst = output:find("{", cursor, true)
+        if not tagFirst then
+            AppendPiece(output:sub(cursor), false)
+            break
+        end
+        local tagLast = output:find("}", tagFirst + 1, true)
+        if not tagLast then
+            AppendPiece(output:sub(cursor), false)
+            break
+        end
+        if not AppendPiece(output:sub(cursor, tagFirst - 1), false) then
+            break
+        end
+        local originalTag = output:sub(tagFirst, tagLast)
+        local replacement = ResolveChatOutputTag(self, renderedPage, output:sub(tagFirst + 1, tagLast - 1), outputMode)
+        if replacement == nil or replacement == false then
+            if not AppendPiece(originalTag, false) then
+                break
+            end
+        else
+            if not AppendPiece(replacement, true) then
+                break
+            end
+        end
+        cursor = tagLast + 1
+    end
+
+    local result = StripChatOutputColors(table.concat(pieces))
+    if outputMode == EXPORT_OUTPUT_MODE and preprocessingTruncated then
+        result = result:gsub("\n+$", "")
+        local separatorBytes = result ~= "" and 1 or 0
+        result = LimitOutputText(
+            result,
+            MAX_OUTPUT_RENDERED_BYTES - #OUTPUT_TRUNCATION_MARKER - separatorBytes,
+            MAX_OUTPUT_RENDERED_LINES - 1
+        ):gsub("\n+$", "")
+        result = result .. (result ~= "" and "\n" or "") .. OUTPUT_TRUNCATION_MARKER
+    end
+    return result, preprocessingTruncated
 end
 
 --- Renders a page into chat-ready plain output.
@@ -178,18 +481,12 @@ end
 -- @tparam[opt] table page Page object.
 -- @tparam[opt=false] boolean useActiveDisplayContext Render the exact active v3 snapshot.
 -- @treturn string output Chat-ready text.
+-- @treturn boolean truncated Whether rendered preprocessing exceeded its safety budget.
 function AngryEra:RenderPageForChatOutput(page, useActiveDisplayContext)
     return RenderPageOutput(self, page, {
+        Mode = CHAT_OUTPUT_MODE,
         UseActiveDisplayContext = useActiveDisplayContext,
-        SanitizeUiEscapes = true,
     })
-end
-
-local MAX_CHAT_MESSAGE_BYTES = 255
-local MAX_CHAT_OUTPUT_MESSAGES = 100
-
-local function IsUtf8ContinuationByte(byte)
-    return byte ~= nil and byte >= 128 and byte < 192
 end
 
 local function FindChatHyperlinks(text)
@@ -214,7 +511,7 @@ local function FindChatHyperlinks(text)
             })
             cursor = last + 1
         else
-            cursor = first + 2
+            break
         end
     end
     return links
@@ -276,6 +573,33 @@ local function QueueChatOutputMessage(queue, message)
     return true
 end
 
+local function ResolveChatOutputChannel()
+    if not isClassic and (IsInGroup(LE_PARTY_CATEGORY_INSTANCE) or IsInRaid(LE_PARTY_CATEGORY_INSTANCE)) then
+        return "INSTANCE_CHAT"
+    end
+    if IsInRaid() then
+        return "RAID"
+    end
+    if IsInGroup() then
+        return "PARTY"
+    end
+end
+
+--- Cancels and invalidates the current paced chat-output generation.
+-- Generation invalidation makes a callback already dispatched by AceTimer
+-- inert, while capturing the timer token prevents stale work from canceling a
+-- replacement output operation.
+-- @treturn boolean canceled Whether a timer was pending.
+function AngryEra:CancelChatOutput()
+    self._chatOutputGeneration = (self._chatOutputGeneration or 0) + 1
+    local timer = self.outputTimer
+    self.outputTimer = nil
+    if timer and type(self.CancelTimer) == "function" then
+        pcall(self.CancelTimer, self, timer)
+    end
+    return timer ~= nil
+end
+
 --- Appends one rendered line to the send queue in chat-sized chunks.
 -- `SendChatMessage` cannot deliver more than 255 bytes, so longer lines wrap
 -- at the last space outside a generated hyperlink. Hyperlinks are kept atomic;
@@ -322,10 +646,14 @@ local function AppendWrappedChatOutputLines(queue, line)
 end
 
 --- Outputs rendered page content to current group chat channel.
--- Lines longer than the chat limit are wrapped at word boundaries before
--- queueing so no part of an assignment is silently dropped.
+-- Lines longer than the chat limit wrap at safe word or UTF-8 boundaries.
+-- Output retains at most 100 messages and reports either queue or preprocessing
+-- truncation locally. Starting another output or crossing a group lifecycle
+-- boundary invalidates the current paced generation.
 -- @tparam[opt] number id Page id, defaults to currently displayed id.
 function AngryEra:OutputDisplayed(id)
+    self:CancelChatOutput()
+
     if type(self.CanLocalPlayerOutput) ~= "function" or not self:CanLocalPlayerOutput() then
         self:Print(RED_FONT_COLOR_CODE .. "You don't have permission to output a page.|r")
         return
@@ -337,57 +665,73 @@ function AngryEra:OutputDisplayed(id)
     end
     local page = AngryAssign_Pages[id]
 
-    local channel
-    if not isClassic and (IsInGroup(LE_PARTY_CATEGORY_INSTANCE) or IsInRaid(LE_PARTY_CATEGORY_INSTANCE)) then
-        channel = "INSTANCE_CHAT"
-    elseif IsInRaid() then
-        channel = "RAID"
-    elseif IsInGroup() then
-        channel = "PARTY"
-    end
+    local channel = ResolveChatOutputChannel()
 
     if channel and page then
-        local output = self:RenderPageForChatOutput(page, useActiveDisplayContext)
-
-        -- If an output is already running, cancel it so we don't overlap spam
-        if self.outputTimer then
-            self:CancelTimer(self.outputTimer)
-            self.outputTimer = nil
-        end
+        local output, preprocessingTruncated = self:RenderPageForChatOutput(page, useActiveDisplayContext)
 
         local queue = {}
-        local truncated = false
+        local queueTruncated = false
         for line in (output .. "\n"):gmatch("([^\n]*)\n") do
             if line ~= "" and not AppendWrappedChatOutputLines(queue, line) then
-                truncated = true
+                queueTruncated = true
                 break
             end
         end
-        if truncated then
+        if queueTruncated then
             self:Print(
                 RED_FONT_COLOR_CODE
                     .. "Chat output stopped after "
                     .. MAX_CHAT_OUTPUT_MESSAGES
                     .. " messages; shorten the page before trying again.|r"
             )
+        elseif preprocessingTruncated then
+            self:Print(
+                RED_FONT_COLOR_CODE
+                    .. "Chat output stopped after processing "
+                    .. MAX_CHAT_PREPROCESS_BYTES
+                    .. " rendered bytes; shorten the page before trying again.|r"
+            )
         end
 
         if #queue > 0 then
             local idx = 1
+            local generation = self._chatOutputGeneration
             -- Send the very first line instantly
             SendChatMessage(queue[idx], channel)
             idx = idx + 1
 
             -- If there are more lines, schedule them at a 0.2s interval
-            if idx <= #queue then
-                self.outputTimer = self:ScheduleRepeatingTimer(function()
+            if idx <= #queue and self._chatOutputGeneration == generation then
+                local timer
+                timer = self:ScheduleRepeatingTimer(function()
+                    if self._chatOutputGeneration ~= generation or self.outputTimer ~= timer then
+                        return
+                    end
+                    if
+                        type(self.CanLocalPlayerOutput) ~= "function"
+                        or not self:CanLocalPlayerOutput()
+                        or ResolveChatOutputChannel() ~= channel
+                    then
+                        self:CancelChatOutput()
+                        return
+                    end
                     SendChatMessage(queue[idx], channel)
                     idx = idx + 1
+                    if self._chatOutputGeneration ~= generation or self.outputTimer ~= timer then
+                        return
+                    end
                     if idx > #queue then
-                        self:CancelTimer(self.outputTimer)
                         self.outputTimer = nil
+                        self._chatOutputGeneration = generation + 1
+                        self:CancelTimer(timer)
                     end
                 end, 0.2)
+                if self._chatOutputGeneration == generation then
+                    self.outputTimer = timer
+                elseif timer then
+                    pcall(self.CancelTimer, self, timer)
+                end
             end
         end
     end
@@ -399,7 +743,8 @@ end
 -- @tparam[opt] table page Page object.
 -- @treturn string output Posting-ready text.
 function AngryEra:ProcessPageForOutput(page)
-    return RenderPageOutput(self, page, {
-        PreserveRaidTargetTags = true,
+    local output = RenderPageOutput(self, page, {
+        Mode = EXPORT_OUTPUT_MODE,
     })
+    return output
 end

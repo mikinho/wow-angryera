@@ -25,12 +25,24 @@ function AngryEra:GetTemplateContext()
 end
 
 local activeRenderFailure = false
+local lastRenderOptions
 function AngryEra:RenderPageContent(page, _, options)
+    lastRenderOptions = options
     if activeRenderFailure and options and options.UseActiveDisplayContext then
         return "", {}, "missing-active-display-context", page
     end
     local renderedPage = options and options.UseActiveDisplayContext and page.ActiveSnapshot or page
-    return renderedPage.Contents, {}, nil, renderedPage
+    local contents = renderedPage.Contents
+    if options and options.MaximumRenderedBytes and #contents > options.MaximumRenderedBytes then
+        return contents:sub(1, options.MaximumRenderedBytes),
+            {},
+            "rendered-output-too-large",
+            renderedPage,
+            nil,
+            nil,
+            true
+    end
+    return contents, {}, nil, renderedPage
 end
 
 local app = { AngryEra = AngryEra }
@@ -66,6 +78,10 @@ local pageOutput = AngryEra:RenderPageForChatOutput({
     Contents = "{PAGE}",
 })
 assert(pageOutput == "Rendered Page", "{page} should use the page passed to the renderer")
+assert(
+    lastRenderOptions.MaximumRenderedBytes == 32 * 1024,
+    "chat rendering should pass the bounded preprocessing budget to RenderPageContent"
+)
 
 local activeOutput = AngryEra:RenderPageForChatOutput({
     Name = "Stored Page",
@@ -134,6 +150,83 @@ local exportOutput = AngryEra:ProcessPageForOutput({
     Contents = "A||B |cffff0000Rend|r",
 })
 assert(exportOutput == "A||B Rend", "export output should strip colors while preserving literal pipes")
+assert(lastRenderOptions.MaximumRenderedBytes == nil, "export rendering must not inherit the chat preprocessing budget")
+
+local exportPageNameOutput = AngryEra:ProcessPageForOutput({
+    Name = "Boss | Phase",
+    Contents = "{page}",
+})
+assert(exportPageNameOutput == "Boss | Phase", "Output export must preserve literal pipes in the page tag")
+assert(
+    AngryEra:RenderPageForChatOutput({ Name = "Boss | Phase", Contents = "{page}" }) == "Boss  Phase",
+    "chat output must continue removing page-name pipes at the SendChatMessage boundary"
+)
+
+local malformedEscapeOutput = AngryEra:RenderPageForChatOutput({
+    Name = "Malformed Page",
+    Contents = "before |H" .. string.rep("|H", 10000),
+})
+assert(
+    malformedEscapeOutput == "before " .. string.rep("H", 10001),
+    "a malformed hyperlink opener must lose its pipes while preserving safe plain text in one bounded pass"
+)
+
+local byteSanitizedOutput = AngryEra:RenderPageForChatOutput({
+    Name = "Byte Page",
+    Contents = "one\r\ntwo\rthree\0" .. string.char(128) .. "ok\t!",
+})
+assert(
+    byteSanitizedOutput == "one\ntwo\nthreeok!",
+    "chat sanitation must normalize line endings and drop invalid UTF-8 and unsafe controls"
+)
+
+local budgetedOutput, budgetTruncated = AngryEra:RenderPageForChatOutput({
+    Name = "Expanded Page",
+    Contents = string.rep("x", 40 * 1024),
+})
+assert(
+    #budgetedOutput == 32 * 1024 and budgetTruncated == true,
+    "chat preprocessing must stop at the rendered byte budget"
+)
+
+local expandedTagsOutput, expandedTagsTruncated = AngryEra:RenderPageForChatOutput({
+    Name = "Expanded Tags Page",
+    Contents = string.rep("{spell 116}", 2000),
+})
+local expandedTagsRemainder = expandedTagsOutput:gsub("|H.-|h.-|h", "")
+assert(
+    expandedTagsTruncated == true
+        and #expandedTagsOutput <= 32 * 1024
+        and not expandedTagsRemainder:find("|H", 1, true)
+        and not expandedTagsRemainder:find("|h", 1, true),
+    "post-sanitization tag expansion must stop before an atomic hyperlink crosses the work budget"
+)
+
+local ordinarySpellLink = AngryEra.utils.helpers.GetSpellLink
+AngryEra.utils.helpers.GetSpellLink = function(id)
+    return "|Hspell:" .. id .. "|h[" .. string.rep("Expanded Spell ", 6) .. "]|h"
+end
+local amplifiedExportOutput = AngryEra:ProcessPageForOutput({
+    Name = "Amplified Export Page",
+    Contents = string.rep("{spell 116}", 1600),
+})
+AngryEra.utils.helpers.GetSpellLink = ordinarySpellLink
+assert(
+    #amplifiedExportOutput <= 64 * 1024
+        and amplifiedExportOutput:sub(-#"[AngryEra: output truncated]") == "[AngryEra: output truncated]",
+    "posting-ready tag expansion must stay inside the shared render budget and surface truncation"
+)
+
+local lineBoundExportOutput = AngryEra:ProcessPageForOutput({
+    Name = "Line-bound Export Page",
+    Contents = string.rep("line\n", 600),
+})
+local _, lineBoundExportBreaks = lineBoundExportOutput:gsub("\n", "")
+assert(
+    lineBoundExportBreaks <= 511
+        and lineBoundExportOutput:sub(-#"[AngryEra: output truncated]") == "[AngryEra: output truncated]",
+    "posting-ready output must include its marker inside the shared line budget"
+)
 
 local outputPermissionChecks = 0
 local deniedOutputMessage
@@ -152,29 +245,54 @@ assert(
     "denied chat output should explain the permission failure"
 )
 
+local outputAllowed = true
 function AngryEra:CanLocalPlayerOutput()
-    return true
+    return outputAllowed
 end
 local sentMessages = {}
 _G.SendChatMessage = function(message, channel)
-    assert(channel == "RAID")
-    table.insert(sentMessages, message)
+    table.insert(sentMessages, { Message = message, Channel = channel })
 end
+local inRaid = true
+local inGroup = true
 _G.IsInRaid = function()
-    return true
+    return inRaid
 end
 _G.IsInGroup = function()
-    return true
+    return inGroup
 end
 local repeatingCallback
+local repeatingToken
+local nextTimerToken = 0
+local timerCallbacks = {}
+local canceledTimers = {}
 function AngryEra:ScheduleRepeatingTimer(callback)
+    nextTimerToken = nextTimerToken + 1
+    local token = "chat-output-timer-" .. nextTimerToken
+    timerCallbacks[token] = callback
     repeatingCallback = callback
-    return "chat-output-timer"
+    repeatingToken = token
+    return token
 end
 function AngryEra:CancelTimer(token)
-    assert(token == "chat-output-timer")
-    repeatingCallback = nil
+    assert(type(token) == "string" and timerCallbacks[token], "chat output should cancel a timer it owns")
+    canceledTimers[token] = true
+    if repeatingToken == token then
+        repeatingCallback = nil
+        repeatingToken = nil
+    end
     return true
+end
+
+local function DrainChatOutput()
+    while repeatingCallback do
+        local callback = repeatingCallback
+        callback()
+    end
+end
+
+local function SentText(index)
+    return sentMessages[index] and sentMessages[index].Message
 end
 
 local longWords = {}
@@ -187,17 +305,21 @@ AngryAssign_Pages[2] = {
     Contents = "short\n" .. wordsLine .. "\n" .. string.rep("x", 600),
 }
 AngryEra:OutputDisplayed(2)
-while repeatingCallback do
-    repeatingCallback()
-end
+DrainChatOutput()
 assert(#sentMessages > 3, "long content should queue multiple wrapped chat lines")
-for _, message in ipairs(sentMessages) do
+for _, sent in ipairs(sentMessages) do
+    local message = sent.Message
     assert(#message > 0 and #message <= 255, "every queued chat line must fit the send limit")
     assert(not message:find("\n", 1, true), "queued chat lines must never contain newlines")
+    assert(sent.Channel == "RAID", "raid output should retain its validated channel")
 end
-assert(sentMessages[1] == "short", "the first rendered line should send immediately and unchanged")
+assert(SentText(1) == "short", "the first rendered line should send immediately and unchanged")
 local expectedStream = (wordsLine .. string.rep("x", 600)):gsub(" ", "")
-local actualStream = table.concat(sentMessages, "", 2):gsub(" ", "")
+local sentText = {}
+for index = 2, #sentMessages do
+    sentText[#sentText + 1] = SentText(index)
+end
+local actualStream = table.concat(sentText):gsub(" ", "")
 assert(actualStream == expectedStream, "wrapping must preserve every non-space character in order")
 
 sentMessages = {}
@@ -209,13 +331,11 @@ AngryAssign_Pages[3] = {
     Contents = string.rep("x", 230) .. "{spell 116}",
 }
 AngryEra:OutputDisplayed(3)
-while repeatingCallback do
-    repeatingCallback()
-end
+DrainChatOutput()
 assert(
     #sentMessages == 2
-        and sentMessages[1] == string.rep("x", 230)
-        and sentMessages[2] == "|Hspell:116|h[Power Word: Fortitude]|h",
+        and SentText(1) == string.rep("x", 230)
+        and SentText(2) == "|Hspell:116|h[Power Word: Fortitude]|h",
     "wrapping must move a boundary-crossing hyperlink intact to the next message"
 )
 
@@ -229,15 +349,111 @@ AngryAssign_Pages[4] = {
     Contents = "{spell 116}",
 }
 AngryEra:OutputDisplayed(4)
-while repeatingCallback do
-    repeatingCallback()
-end
+DrainChatOutput()
 assert(#sentMessages == 2, "an oversized hyperlink label should wrap as plain text")
+local oversizedLinkMessages = SentText(1) .. SentText(2)
 assert(
-    table.concat(sentMessages) == oversizedLinkLabel
-        and not table.concat(sentMessages):find("|H", 1, true)
-        and not table.concat(sentMessages):find("|h", 1, true),
+    oversizedLinkMessages == oversizedLinkLabel
+        and not oversizedLinkMessages:find("|H", 1, true)
+        and not oversizedLinkMessages:find("|h", 1, true),
     "an individually oversized hyperlink must fall back to its visible label"
+)
+
+sentMessages = {}
+AngryAssign_Pages[7] = {
+    Name = "Exact Boundary Page",
+    Contents = string.rep("a", 255),
+}
+AngryEra:OutputDisplayed(7)
+assert(#sentMessages == 1 and #SentText(1) == 255, "an exact 255-byte line must remain one message")
+
+sentMessages = {}
+local eAcute = string.char(195, 169)
+AngryAssign_Pages[8] = {
+    Name = "UTF-8 Boundary Page",
+    Contents = string.rep("a", 254) .. eAcute,
+}
+AngryEra:OutputDisplayed(8)
+DrainChatOutput()
+assert(
+    #sentMessages == 2 and #SentText(1) == 254 and SentText(2) == eAcute,
+    "a UTF-8 sequence crossing byte 255 must move intact to the next message"
+)
+
+sentMessages = {}
+AngryAssign_Pages[9] = {
+    Name = "Hard Boundary Page",
+    Contents = string.rep("b", 256),
+}
+AngryEra:OutputDisplayed(9)
+DrainChatOutput()
+assert(
+    #sentMessages == 2 and #SentText(1) == 255 and SentText(2) == "b",
+    "a 256-byte ASCII line must split exactly at the chat boundary"
+)
+
+sentMessages = {}
+AngryAssign_Pages[10] = {
+    Name = "Permission Page",
+    Contents = "allowed-first\nmust-not-send",
+}
+AngryEra:OutputDisplayed(10)
+local permissionTimer = repeatingToken
+local permissionCallback = repeatingCallback
+outputAllowed = false
+permissionCallback()
+assert(
+    #sentMessages == 1 and SentText(1) == "allowed-first" and canceledTimers[permissionTimer],
+    "paced output must stop before sending after local output permission is lost"
+)
+outputAllowed = true
+
+sentMessages = {}
+AngryAssign_Pages[11] = {
+    Name = "Channel Page",
+    Contents = "raid-first\nwrong-group",
+}
+AngryEra:OutputDisplayed(11)
+local channelTimer = repeatingToken
+local channelCallback = repeatingCallback
+inRaid = false
+channelCallback()
+assert(
+    #sentMessages == 1 and SentText(1) == "raid-first" and canceledTimers[channelTimer],
+    "paced output must stop when the current group channel changes"
+)
+inRaid = true
+
+sentMessages = {}
+AngryAssign_Pages[12] = {
+    Name = "Old Queue",
+    Contents = "old-first\nold-stale",
+}
+AngryAssign_Pages[13] = {
+    Name = "New Queue",
+    Contents = "new-first\nnew-second\nnew-third",
+}
+AngryEra:OutputDisplayed(12)
+local staleTimer = repeatingToken
+local staleCallback = repeatingCallback
+AngryEra:OutputDisplayed(13)
+local replacementTimer = repeatingToken
+staleCallback()
+assert(
+    canceledTimers[staleTimer]
+        and not canceledTimers[replacementTimer]
+        and AngryEra.outputTimer == replacementTimer
+        and #sentMessages == 2,
+    "an already-dispatched stale callback must not send or cancel its replacement"
+)
+DrainChatOutput()
+assert(
+    #sentMessages == 4
+        and SentText(1) == "old-first"
+        and SentText(2) == "new-first"
+        and SentText(3) == "new-second"
+        and SentText(4) == "new-third",
+    "the replacement output generation must finish after stale work becomes inert"
 )
 
 sentMessages = {}
@@ -247,7 +463,7 @@ AngryAssign_Pages[5] = {
 }
 AngryEra:OutputDisplayed(5)
 assert(
-    #sentMessages == 1 and sentMessages[1] == "x",
+    #sentMessages == 1 and SentText(1) == "x",
     "newline-heavy pages must send only their real content without exploding the line splitter"
 )
 
@@ -262,11 +478,9 @@ AngryAssign_Pages[6] = {
     Contents = table.concat(tinyLines, "\n"),
 }
 AngryEra:OutputDisplayed(6)
-while repeatingCallback do
-    repeatingCallback()
-end
+DrainChatOutput()
 assert(
-    #sentMessages == 100 and sentMessages[1] == "line1" and sentMessages[100] == "line100",
+    #sentMessages == 100 and SentText(1) == "line1" and SentText(100) == "line100",
     "chat output must stop at the bounded message count without reordering the retained prefix"
 )
 assert(
