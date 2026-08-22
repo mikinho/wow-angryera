@@ -251,6 +251,29 @@ assert(
     "newline-heavy pages must send only their real content without exploding the line splitter"
 )
 
+sentMessages = {}
+deniedOutputMessage = nil
+local tinyLines = {}
+for i = 1, 150 do
+    table.insert(tinyLines, "line" .. i)
+end
+AngryAssign_Pages[6] = {
+    Name = "Bounded Output Page",
+    Contents = table.concat(tinyLines, "\n"),
+}
+AngryEra:OutputDisplayed(6)
+while repeatingCallback do
+    repeatingCallback()
+end
+assert(
+    #sentMessages == 100 and sentMessages[1] == "line1" and sentMessages[100] == "line100",
+    "chat output must stop at the bounded message count without reordering the retained prefix"
+)
+assert(
+    deniedOutputMessage and deniedOutputMessage:find("stopped after 100 messages", 1, true),
+    "truncated chat output must explain the local safety limit"
+)
+
 local outputId = false
 function AngryEra:OutputDisplayed(id)
     outputId = id

@@ -186,6 +186,7 @@ function AngryEra:RenderPageForChatOutput(page, useActiveDisplayContext)
 end
 
 local MAX_CHAT_MESSAGE_BYTES = 255
+local MAX_CHAT_OUTPUT_MESSAGES = 100
 
 local function IsUtf8ContinuationByte(byte)
     return byte ~= nil and byte >= 128 and byte < 192
@@ -267,18 +268,29 @@ local function FindChatHyperlinkCrossing(links, cut)
     end
 end
 
+local function QueueChatOutputMessage(queue, message)
+    if #queue >= MAX_CHAT_OUTPUT_MESSAGES then
+        return false
+    end
+    table.insert(queue, message)
+    return true
+end
+
 --- Appends one rendered line to the send queue in chat-sized chunks.
 -- `SendChatMessage` cannot deliver more than 255 bytes, so longer lines wrap
 -- at the last space outside a generated hyperlink. Hyperlinks are kept atomic;
 -- an individually oversized link falls back to its visible label. Plain text
 -- uses a hard split that never lands inside a UTF-8 sequence.
+-- @treturn boolean complete Whether the entire line fit in the bounded queue.
 local function AppendWrappedChatOutputLines(queue, line)
     line = FlattenOversizedChatHyperlinks(line)
     while #line > MAX_CHAT_MESSAGE_BYTES do
         local links = FindChatHyperlinks(line)
         local space = FindLastSafeChatSpace(line, links)
         if space and space > 1 then
-            table.insert(queue, line:sub(1, space - 1))
+            if not QueueChatOutputMessage(queue, line:sub(1, space - 1)) then
+                return false
+            end
             line = line:sub(space + 1)
         else
             local cut = MAX_CHAT_MESSAGE_BYTES
@@ -288,22 +300,25 @@ local function AppendWrappedChatOutputLines(queue, line)
                 while prefixLast > 0 and line:byte(prefixLast) == 32 do
                     prefixLast = prefixLast - 1
                 end
-                if prefixLast > 0 then
-                    table.insert(queue, line:sub(1, prefixLast))
+                if prefixLast > 0 and not QueueChatOutputMessage(queue, line:sub(1, prefixLast)) then
+                    return false
                 end
                 line = line:sub(crossingLink.First)
             else
                 while cut > 1 and IsUtf8ContinuationByte(line:byte(cut + 1)) do
                     cut = cut - 1
                 end
-                table.insert(queue, line:sub(1, cut))
+                if not QueueChatOutputMessage(queue, line:sub(1, cut)) then
+                    return false
+                end
                 line = line:sub(cut + 1)
             end
         end
     end
-    if line ~= "" then
-        table.insert(queue, line)
+    if line ~= "" and not QueueChatOutputMessage(queue, line) then
+        return false
     end
+    return true
 end
 
 --- Outputs rendered page content to current group chat channel.
@@ -341,10 +356,20 @@ function AngryEra:OutputDisplayed(id)
         end
 
         local queue = {}
+        local truncated = false
         for line in (output .. "\n"):gmatch("([^\n]*)\n") do
-            if line ~= "" then
-                AppendWrappedChatOutputLines(queue, line)
+            if line ~= "" and not AppendWrappedChatOutputLines(queue, line) then
+                truncated = true
+                break
             end
+        end
+        if truncated then
+            self:Print(
+                RED_FONT_COLOR_CODE
+                    .. "Chat output stopped after "
+                    .. MAX_CHAT_OUTPUT_MESSAGES
+                    .. " messages; shorten the page before trying again.|r"
+            )
         end
 
         if #queue > 0 then
