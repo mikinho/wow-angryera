@@ -80,7 +80,7 @@ local function Utf8SafePrefix(text, byteLimit)
     return text:sub(1, cut)
 end
 
-local function LimitOutputText(text, byteLimit, lineLimit)
+local function LimitOutputText(text, byteLimit, lineLimit, preserveHyperlinks)
     local allowedLength = math.min(#text, math.max(0, byteLimit))
     local maximumLineBreaks = math.max(0, lineLimit - 1)
     local lineBreakCount = 0
@@ -97,7 +97,33 @@ local function LimitOutputText(text, byteLimit, lineLimit)
         lineBreakCount = lineBreakCount + 1
         searchFrom = newline + 1
     end
-    return Utf8SafePrefix(text, allowedLength)
+    local prefix = Utf8SafePrefix(text, allowedLength)
+    if preserveHyperlinks ~= true or #prefix == #text then
+        return prefix
+    end
+
+    local cut = #prefix
+    local cursor = 1
+    while cursor <= cut do
+        local first = text:find("|H", cursor, true)
+        if not first or first > cut then
+            break
+        end
+        local _, openLast = text:find("|h", first + 2, true)
+        local closeFirst
+        local last
+        if openLast then
+            closeFirst, last = text:find("|h", openLast + 1, true)
+        end
+        if not openLast or not closeFirst or not last then
+            break
+        end
+        if last > cut then
+            return text:sub(1, first - 1)
+        end
+        cursor = last + 1
+    end
+    return prefix
 end
 
 --- Returns the byte length of one valid RFC 3629 UTF-8 sequence.
@@ -464,7 +490,8 @@ local function RenderPageOutput(self, page, options)
         result = LimitOutputText(
             result,
             MAX_OUTPUT_RENDERED_BYTES - #OUTPUT_TRUNCATION_MARKER - separatorBytes,
-            MAX_OUTPUT_RENDERED_LINES - 1
+            MAX_OUTPUT_RENDERED_LINES - 1,
+            true
         ):gsub("\n+$", "")
         result = result .. (result ~= "" and "\n" or "") .. OUTPUT_TRUNCATION_MARKER
     end

@@ -204,17 +204,23 @@ assert(
 
 local ordinarySpellLink = AngryEra.utils.helpers.GetSpellLink
 AngryEra.utils.helpers.GetSpellLink = function(id)
-    return "|Hspell:" .. id .. "|h[" .. string.rep("Expanded Spell ", 6) .. "]|h"
+    return "|Hspell:" .. id .. "|h[" .. string.rep("x", 25) .. "]|h"
 end
 local amplifiedExportOutput = AngryEra:ProcessPageForOutput({
     Name = "Amplified Export Page",
     Contents = string.rep("{spell 116}", 1600),
 })
 AngryEra.utils.helpers.GetSpellLink = ordinarySpellLink
+local _, amplifiedExportOpenLinks = amplifiedExportOutput:gsub("|H", "")
+local _, amplifiedExportLinkDelimiters = amplifiedExportOutput:gsub("|h", "")
 assert(
     #amplifiedExportOutput <= 64 * 1024
         and amplifiedExportOutput:sub(-#"[AngryEra: output truncated]") == "[AngryEra: output truncated]",
     "posting-ready tag expansion must stay inside the shared render budget and surface truncation"
+)
+assert(
+    amplifiedExportLinkDelimiters == amplifiedExportOpenLinks * 2,
+    "making room for the export truncation marker must drop a whole generated hyperlink"
 )
 
 local lineBoundExportOutput = AngryEra:ProcessPageForOutput({
