@@ -191,24 +191,114 @@ local function IsUtf8ContinuationByte(byte)
     return byte ~= nil and byte >= 128 and byte < 192
 end
 
+local function FindChatHyperlinks(text)
+    local links = {}
+    local cursor = 1
+    while cursor <= #text do
+        local first = text:find("|H", cursor, true)
+        if not first then
+            break
+        end
+        local _, openLast = text:find("|h", first + 2, true)
+        local closeFirst
+        local last
+        if openLast then
+            closeFirst, last = text:find("|h", openLast + 1, true)
+        end
+        if openLast and closeFirst and last then
+            table.insert(links, {
+                First = first,
+                Last = last,
+                Label = text:sub(openLast + 1, closeFirst - 1),
+            })
+            cursor = last + 1
+        else
+            cursor = first + 2
+        end
+    end
+    return links
+end
+
+local function FlattenOversizedChatHyperlinks(line)
+    local links = FindChatHyperlinks(line)
+    local pieces
+    local cursor = 1
+    for _, link in ipairs(links) do
+        if link.Last - link.First + 1 > MAX_CHAT_MESSAGE_BYTES then
+            pieces = pieces or {}
+            table.insert(pieces, line:sub(cursor, link.First - 1))
+            table.insert(pieces, SanitizeUntrustedChatText(link.Label))
+            cursor = link.Last + 1
+        end
+    end
+    if not pieces then
+        return line
+    end
+    table.insert(pieces, line:sub(cursor))
+    return table.concat(pieces)
+end
+
+local function FindLastSafeChatSpace(line, links)
+    local lastSpace
+    local linkIndex = 1
+    local link = links[linkIndex]
+    local limit = math.min(#line, MAX_CHAT_MESSAGE_BYTES + 1)
+    for position = 1, limit do
+        while link and position > link.Last do
+            linkIndex = linkIndex + 1
+            link = links[linkIndex]
+        end
+        local insideLink = link and position >= link.First
+        if not insideLink and line:byte(position) == 32 then
+            lastSpace = position
+        end
+    end
+    return lastSpace
+end
+
+local function FindChatHyperlinkCrossing(links, cut)
+    for _, link in ipairs(links) do
+        if cut >= link.First and cut < link.Last then
+            return link
+        end
+        if link.First > cut then
+            return nil
+        end
+    end
+end
+
 --- Appends one rendered line to the send queue in chat-sized chunks.
 -- `SendChatMessage` cannot deliver more than 255 bytes, so longer lines wrap
--- at the last space inside the limit, falling back to a hard split that never
--- lands inside a UTF-8 sequence.
+-- at the last space outside a generated hyperlink. Hyperlinks are kept atomic;
+-- an individually oversized link falls back to its visible label. Plain text
+-- uses a hard split that never lands inside a UTF-8 sequence.
 local function AppendWrappedChatOutputLines(queue, line)
+    line = FlattenOversizedChatHyperlinks(line)
     while #line > MAX_CHAT_MESSAGE_BYTES do
-        local head = line:sub(1, MAX_CHAT_MESSAGE_BYTES + 1)
-        local afterSpace = head:match("^.* ()")
-        if afterSpace and afterSpace > 2 then
-            table.insert(queue, line:sub(1, afterSpace - 2))
-            line = line:sub(afterSpace)
+        local links = FindChatHyperlinks(line)
+        local space = FindLastSafeChatSpace(line, links)
+        if space and space > 1 then
+            table.insert(queue, line:sub(1, space - 1))
+            line = line:sub(space + 1)
         else
             local cut = MAX_CHAT_MESSAGE_BYTES
-            while cut > 1 and IsUtf8ContinuationByte(line:byte(cut + 1)) do
-                cut = cut - 1
+            local crossingLink = FindChatHyperlinkCrossing(links, cut)
+            if crossingLink and crossingLink.First > 1 then
+                local prefixLast = crossingLink.First - 1
+                while prefixLast > 0 and line:byte(prefixLast) == 32 do
+                    prefixLast = prefixLast - 1
+                end
+                if prefixLast > 0 then
+                    table.insert(queue, line:sub(1, prefixLast))
+                end
+                line = line:sub(crossingLink.First)
+            else
+                while cut > 1 and IsUtf8ContinuationByte(line:byte(cut + 1)) do
+                    cut = cut - 1
+                end
+                table.insert(queue, line:sub(1, cut))
+                line = line:sub(cut + 1)
             end
-            table.insert(queue, line:sub(1, cut))
-            line = line:sub(cut + 1)
         end
     end
     if line ~= "" then

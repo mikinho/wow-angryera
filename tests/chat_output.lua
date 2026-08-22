@@ -201,11 +201,51 @@ local actualStream = table.concat(sentMessages, "", 2):gsub(" ", "")
 assert(actualStream == expectedStream, "wrapping must preserve every non-space character in order")
 
 sentMessages = {}
+AngryEra.utils.helpers.GetSpellLink = function(id)
+    return "|cff71d5ff|Hspell:" .. id .. "|h[Power Word: Fortitude]|h|r"
+end
 AngryAssign_Pages[3] = {
+    Name = "Linked Page",
+    Contents = string.rep("x", 230) .. "{spell 116}",
+}
+AngryEra:OutputDisplayed(3)
+while repeatingCallback do
+    repeatingCallback()
+end
+assert(
+    #sentMessages == 2
+        and sentMessages[1] == string.rep("x", 230)
+        and sentMessages[2] == "|Hspell:116|h[Power Word: Fortitude]|h",
+    "wrapping must move a boundary-crossing hyperlink intact to the next message"
+)
+
+sentMessages = {}
+local oversizedLinkLabel = "[" .. string.rep("z", 260) .. "]"
+AngryEra.utils.helpers.GetSpellLink = function(id)
+    return "|Hspell:" .. id .. "|h" .. oversizedLinkLabel .. "|h"
+end
+AngryAssign_Pages[4] = {
+    Name = "Oversized Link Page",
+    Contents = "{spell 116}",
+}
+AngryEra:OutputDisplayed(4)
+while repeatingCallback do
+    repeatingCallback()
+end
+assert(#sentMessages == 2, "an oversized hyperlink label should wrap as plain text")
+assert(
+    table.concat(sentMessages) == oversizedLinkLabel
+        and not table.concat(sentMessages):find("|H", 1, true)
+        and not table.concat(sentMessages):find("|h", 1, true),
+    "an individually oversized hyperlink must fall back to its visible label"
+)
+
+sentMessages = {}
+AngryAssign_Pages[5] = {
     Name = "Newline Page",
     Contents = string.rep("\n", 9000) .. "x",
 }
-AngryEra:OutputDisplayed(3)
+AngryEra:OutputDisplayed(5)
 assert(
     #sentMessages == 1 and sentMessages[1] == "x",
     "newline-heavy pages must send only their real content without exploding the line splitter"
