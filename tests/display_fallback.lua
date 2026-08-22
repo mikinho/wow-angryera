@@ -8,6 +8,8 @@ end
 
 local currentTime = 1000
 local unpackValues = unpack or rawget(table, "unpack")
+local mustacheStreamingCalls = 0
+local mustacheStreamWrites = 0
 
 function _G.time()
     return currentTime
@@ -81,17 +83,39 @@ local app = {
         lwin = {},
         LSM = {},
         LibMustache = {
-            render = function(text, context)
-                return (
-                    text:gsub("{{%s*([^{}]-)%s*}}", function(key)
-                        key = key:match("^%s*(.-)%s*$")
-                        local value = context[key]
-                        if value == nil then
-                            return "{{" .. key .. "}}"
+            render = function(text, context, _, write)
+                local function Value(key)
+                    key = key:match("^%s*(.-)%s*$")
+                    local value = context[key]
+                    if value == nil then
+                        return "{{" .. key .. "}}"
+                    end
+                    return tostring(value)
+                end
+
+                if type(write) ~= "function" then
+                    return (text:gsub("{{%s*([^{}]-)%s*}}", Value))
+                end
+
+                mustacheStreamingCalls = mustacheStreamingCalls + 1
+                local cursor = 1
+                while true do
+                    local first, last, key = text:find("{{%s*([^{}]-)%s*}}", cursor)
+                    if not first then
+                        if cursor <= #text then
+                            mustacheStreamWrites = mustacheStreamWrites + 1
+                            write(text:sub(cursor))
                         end
-                        return tostring(value)
-                    end)
-                )
+                        break
+                    end
+                    if first > cursor then
+                        mustacheStreamWrites = mustacheStreamWrites + 1
+                        write(text:sub(cursor, first - 1))
+                    end
+                    mustacheStreamWrites = mustacheStreamWrites + 1
+                    write(Value(key))
+                    cursor = last + 1
+                end
             end,
         },
     },
@@ -110,6 +134,8 @@ assert(loadfile("modules/chat_output.lua"))("AngryEra", app)
 assert(loadfile("modules/api.lua"))("AngryEra", app)
 
 local AngryEra = app.AngryEra
+local displayLimits = AngryEra.utils.display.Limits
+local visibleLineLimit = displayLimits.VisibleLines
 
 local localInstallationId = "ae3i:1:2:3:4"
 local remoteInstallationId = "ae3i:a:b:c:d"
@@ -308,11 +334,79 @@ local originalContents = AngryAssign_Pages[2].Contents
 local newlineResultLimitCount = 9000
 AngryAssign_Pages[2].Contents = string.rep("\n", newlineResultLimitCount) .. "result-limit sentinel"
 AngryEra:UpdateDisplayed()
+assert(#rendered <= visibleLineLimit, "newline-heavy pages should never enqueue more lines than the display can retain")
 assert(
-    #rendered == newlineResultLimitCount + 1 and rendered[1] == "result-limit sentinel" and rendered[#rendered] == " ",
-    "newline-heavy pages should render every line without exceeding Lua's multiple-result limit"
+    RenderedBody():find("[AngryEra: display truncated]", 1, true),
+    "a bounded display should show a truncation marker"
+)
+assert(
+    AngryEra._displayRenderDiagnostic == AngryEra.utils.display.RenderOutputTooLarge,
+    "a bounded display should retain a machine-readable diagnostic"
 )
 AngryAssign_Pages[2].Contents = originalContents
+
+local sparseChatOutput = AngryEra:RenderPageForChatOutput({
+    Name = "Sparse Chat Page",
+    Contents = string.rep("\n", 9000) .. "sparse sentinel",
+})
+assert(
+    sparseChatOutput:sub(-#"sparse sentinel") == "sparse sentinel",
+    "chat's byte-bounded renderer should preserve content after sparse blank lines"
+)
+
+local windowLines = {}
+for index = 1, 100 do
+    windowLines[index] = "line " .. index
+end
+AngryAssign_Pages[2].Contents = table.concat(windowLines, "\n")
+AngryAssign_State.directionUp = false
+AngryEra:UpdateDisplayed()
+assert(#rendered == visibleLineLimit, "downward display rendering should use one fixed visible window")
+assert(
+    rendered[1] == "line " .. visibleLineLimit and rendered[#rendered] == "line 1",
+    "downward display rendering should preserve the first visible window and reverse insertion order"
+)
+
+AngryAssign_State.directionUp = true
+AngryEra:UpdateDisplayed()
+assert(#rendered == visibleLineLimit, "upward display rendering should use one fixed ring")
+assert(
+    rendered[1] == "line 31" and rendered[#rendered] == "line 100",
+    "upward display rendering should retain the final visible window in source order"
+)
+
+AngryAssign_Pages[2].Contents = "alpha\nbeta\n"
+AngryAssign_State.directionUp = false
+AngryEra:UpdateDisplayed()
+assert(
+    #rendered == 3 and rendered[1] == " " and rendered[2] == "beta" and rendered[3] == "alpha",
+    "downward display rendering should preserve a trailing empty line and reverse only insertion order"
+)
+AngryAssign_State.directionUp = true
+AngryEra:UpdateDisplayed()
+assert(
+    #rendered == 3 and rendered[1] == "alpha" and rendered[2] == "beta" and rendered[3] == " ",
+    "upward display rendering should preserve source order and a trailing empty line"
+)
+
+local writesBeforeAmplification = mustacheStreamWrites
+AngryAssign_State.directionUp = false
+AngryAssign_Pages[2].Contents = string.rep("{{A}}", 4000)
+AngryAssign_Pages[2].Vars = "{\"A\":\"" .. string.rep("\\n", 2400) .. "\"}"
+AngryEra:UpdateDisplayed()
+assert(mustacheStreamingCalls > 0, "display rendering should provide LibMustache's streaming writer")
+assert(
+    mustacheStreamWrites - writesBeforeAmplification < 10,
+    "Mustache amplification should abort at the render budget instead of visiting every template token"
+)
+assert(#rendered <= visibleLineLimit, "amplified templates should remain bounded to the visible line limit")
+assert(
+    RenderedBody():find("[AngryEra: display truncated]", 1, true),
+    "amplified templates should display a truncation marker"
+)
+AngryAssign_Pages[2].Contents = originalContents
+AngryAssign_Pages[2].Vars = "MT=Zessy\n$MT=Meta"
+AngryAssign_State.directionUp = false
 
 local eventsBeforeAncestorRename = noteEventCount
 AngryAssign_Categories[3].Name = "Classic Raids"

@@ -27,7 +27,246 @@ local currentGroup = nil
 local AUTO_HIDE_REVEAL_SECONDS = 3
 local AUTO_HIDE_FADE_SECONDS = 0.2
 local COMBAT_FADE_ALPHA = 0.1
+local DISPLAY_VISIBLE_LINE_LIMIT = 70
+local DISPLAY_RENDERED_BYTE_LIMIT = 64 * 1024
+local DISPLAY_RENDERED_LINE_LIMIT = 512
+local DISPLAY_LAYOUT_EXPANSION_LIMIT = 8
+local RENDER_OUTPUT_TOO_LARGE = "rendered-output-too-large"
+local DISPLAY_TRUNCATION_MARKER = "|r|cffff7f00[AngryEra: display truncated]|r"
+local RENDER_BUDGET_REACHED = {}
 local updateFlasher, updateFlasher2
+
+local displayUtilities = AngryEra.utils.display or {}
+AngryEra.utils.display = displayUtilities
+displayUtilities.Limits = {
+    VisibleLines = DISPLAY_VISIBLE_LINE_LIMIT,
+    RenderedBytes = DISPLAY_RENDERED_BYTE_LIMIT,
+    RenderedLines = DISPLAY_RENDERED_LINE_LIMIT,
+    LayoutExpansions = DISPLAY_LAYOUT_EXPANSION_LIMIT,
+}
+displayUtilities.RenderOutputTooLarge = RENDER_OUTPUT_TOO_LARGE
+displayUtilities.TruncationMarker = DISPLAY_TRUNCATION_MARKER
+
+local function Utf8SafePrefix(value, byteLimit)
+    if #value <= byteLimit then
+        return value
+    end
+    if byteLimit <= 0 then
+        return ""
+    end
+
+    local prefix = value:sub(1, byteLimit)
+    local characterStart = #prefix
+    while characterStart > 0 do
+        local byte = prefix:byte(characterStart)
+        if byte < 0x80 or byte >= 0xC0 then
+            break
+        end
+        characterStart = characterStart - 1
+    end
+    if characterStart == 0 then
+        return ""
+    end
+
+    local lead = prefix:byte(characterStart)
+    local expectedBytes = 1
+    if lead >= 0xF0 and lead <= 0xF7 then
+        expectedBytes = 4
+    elseif lead >= 0xE0 and lead <= 0xEF then
+        expectedBytes = 3
+    elseif lead >= 0xC0 and lead <= 0xDF then
+        expectedBytes = 2
+    end
+    if #prefix - characterStart + 1 < expectedBytes then
+        return prefix:sub(1, characterStart - 1)
+    end
+    return prefix
+end
+
+-- Creates a streaming sink that never retains more than the requested render
+-- budget. LibMustache can write directly into it, avoiding its normal unbounded
+-- output table and final table.concat for highly repetitive templates.
+local function CreateRenderedTextSink(byteLimit, lineLimit)
+    local parts = {}
+    local byteCount = 0
+    local lineBreakCount = 0
+    local truncated = false
+    local maximumLineBreaks = math.max(0, lineLimit - 1)
+
+    local function Write(fragment)
+        if fragment == nil then
+            return true
+        end
+        if type(fragment) ~= "string" then
+            fragment = tostring(fragment)
+        end
+        if fragment == "" then
+            return true
+        end
+
+        local remainingBytes = math.max(0, byteLimit - byteCount)
+        local allowedLength = math.min(#fragment, remainingBytes)
+        local overflow = allowedLength < #fragment
+        local searchFrom = 1
+        while searchFrom <= allowedLength do
+            local newline = fragment:find("\n", searchFrom, true)
+            if not newline or newline > allowedLength then
+                break
+            end
+            if lineBreakCount >= maximumLineBreaks then
+                allowedLength = newline - 1
+                overflow = true
+                break
+            end
+            lineBreakCount = lineBreakCount + 1
+            searchFrom = newline + 1
+        end
+
+        local piece = Utf8SafePrefix(fragment, allowedLength)
+        if #piece < allowedLength then
+            overflow = true
+        end
+        if piece ~= "" then
+            parts[#parts + 1] = piece
+            byteCount = byteCount + #piece
+        end
+        if overflow then
+            truncated = true
+            return false
+        end
+        return true
+    end
+
+    local function Result()
+        return table.concat(parts), truncated
+    end
+
+    return Write, Result
+end
+
+local function LimitRenderedText(text, byteLimit, lineLimit)
+    text = type(text) == "string" and text or ""
+    if #text <= byteLimit and lineLimit > 0 then
+        local lineBreakCount = 0
+        local maximumLineBreaks = lineLimit - 1
+        local searchFrom = 1
+        while true do
+            local newline = text:find("\n", searchFrom, true)
+            if not newline then
+                return text, false
+            end
+            if lineBreakCount >= maximumLineBreaks then
+                break
+            end
+            lineBreakCount = lineBreakCount + 1
+            searchFrom = newline + 1
+        end
+    end
+
+    local write, result = CreateRenderedTextSink(byteLimit, lineLimit)
+    write(text)
+    return result()
+end
+
+local function LimitLayoutPlaceholders(text)
+    local parts = {}
+    local cursor = 1
+    local expansionCount = 0
+    local hasLayoutPlaceholder = false
+    local truncated = false
+
+    while true do
+        local first = text:find("{layout", cursor, true)
+        if not first then
+            parts[#parts + 1] = text:sub(cursor)
+            break
+        end
+        local last = text:find("}", first + 7, true)
+        if not last then
+            parts[#parts + 1] = text:sub(cursor)
+            break
+        end
+
+        parts[#parts + 1] = text:sub(cursor, first - 1)
+        local token = text:sub(first, last)
+        if token == "{layout}" or token:match("^{layout%s+[^}]+}$") then
+            hasLayoutPlaceholder = true
+            expansionCount = expansionCount + 1
+            if expansionCount <= DISPLAY_LAYOUT_EXPANSION_LIMIT then
+                parts[#parts + 1] = token
+            else
+                truncated = true
+            end
+        else
+            parts[#parts + 1] = token
+        end
+        cursor = last + 1
+    end
+
+    return table.concat(parts), truncated, hasLayoutPlaceholder
+end
+
+local function RenderMustacheBounded(text, ctx, byteLimit, lineLimit)
+    if not LibMustache or type(LibMustache.render) ~= "function" then
+        return text, false
+    end
+
+    local write, result = CreateRenderedTextSink(byteLimit, lineLimit)
+    local writerInvoked = false
+    local function StreamWrite(fragment)
+        writerInvoked = true
+        if not write(fragment) then
+            error(RENDER_BUDGET_REACHED, 0)
+        end
+    end
+
+    local success, rendered = pcall(LibMustache.render, text, ctx, nil, StreamWrite)
+    if not success then
+        if rendered == RENDER_BUDGET_REACHED then
+            return result()
+        end
+        return text, false
+    end
+    if writerInvoked then
+        return result()
+    end
+    if type(rendered) == "string" then
+        return LimitRenderedText(rendered, byteLimit, lineLimit)
+    end
+    return "", false
+end
+
+local function LimitTextToLines(text, lineLimit)
+    if lineLimit <= 0 then
+        return ""
+    end
+    local maximumLineBreaks = lineLimit - 1
+    local lineBreakCount = 0
+    local searchFrom = 1
+    while true do
+        local newline = text:find("\n", searchFrom, true)
+        if not newline then
+            return text
+        end
+        if lineBreakCount >= maximumLineBreaks then
+            return text:sub(1, newline - 1)
+        end
+        lineBreakCount = lineBreakCount + 1
+        searchFrom = newline + 1
+    end
+end
+
+local function AppendTruncationMarker(text, byteLimit, lineLimit)
+    text = type(text) == "string" and text or ""
+    text = text:gsub("\n+$", "")
+    text = LimitTextToLines(text, math.max(0, lineLimit - 1))
+
+    local separator = text ~= "" and "\n" or ""
+    local contentByteLimit = math.max(0, byteLimit - #separator - #DISPLAY_TRUNCATION_MARKER)
+    text = Utf8SafePrefix(text, contentByteLimit):gsub("\n+$", "")
+    separator = text ~= "" and "\n" or ""
+    return text .. separator .. DISPLAY_TRUNCATION_MARKER
+end
 
 local function DisplayVisualState(self)
     local state = self._displayVisualState
@@ -483,7 +722,7 @@ function AngryEra:CreateDisplay()
     text:SetIndentedWordWrap(true)
     text:SetJustifyH("LEFT")
     text:SetFading(false)
-    text:SetMaxLines(70)
+    text:SetMaxLines(DISPLAY_VISIBLE_LINE_LIMIT)
     text:SetHeight(700)
     text:SetHyperlinksEnabled(false)
     self.display_text = text
@@ -980,20 +1219,36 @@ local function BuildLayoutProviders(vars)
     }
 end
 
---- Renders a page with merged category/page variables and Mustache.
+--- Renders a page with merged category/page variables and budgeted Mustache output.
 -- @tparam table page Page table.
 -- @tparam table ctx Template context table.
--- @tparam[opt] table options Set `UseActiveDisplayContext` for the exact v3 display snapshot.
+-- @tparam[opt] table options Set `UseActiveDisplayContext` for the exact v3 display snapshot. Optional
+-- `MaximumRenderedBytes` may lower the byte budget. `MaximumRenderedLines` may select any line budget
+-- still bounded by that byte budget; the on-screen caller retains the default display limit.
 -- @treturn string text Rendered text.
 -- @treturn table mergedVars Merged variable map used for rendering.
 -- @treturn string|nil variableError
 -- @treturn table renderedPage Exact page record used for rendering.
 -- @treturn table ancestorVariableLayers Exact root-to-parent variable layers used for rendering.
 -- @treturn boolean rosterReactive Whether the render depends on live roster state.
+-- @treturn boolean renderTruncated Whether a byte, line, or layout expansion budget was reached.
 function AngryEra:RenderPageContent(page, ctx, options)
     local renderedPage = page
     local layers
     local variableError
+    local renderTruncated = false
+    local renderedByteLimit = DISPLAY_RENDERED_BYTE_LIMIT
+    local renderedLineLimit = DISPLAY_RENDERED_LINE_LIMIT
+    if type(options) == "table" then
+        local requestedByteLimit = tonumber(options.MaximumRenderedBytes)
+        local requestedLineLimit = tonumber(options.MaximumRenderedLines)
+        if requestedByteLimit and requestedByteLimit > 0 then
+            renderedByteLimit = math.min(renderedByteLimit, math.floor(requestedByteLimit))
+        end
+        if requestedLineLimit and requestedLineLimit > 0 then
+            renderedLineLimit = math.min(renderedByteLimit + 1, math.floor(requestedLineLimit))
+        end
+    end
     if type(options) == "table" and options.UseActiveDisplayContext == true then
         if
             type(self.GetActiveDisplayReference) ~= "function"
@@ -1038,6 +1293,9 @@ function AngryEra:RenderPageContent(page, ctx, options)
 
     local contents = type(renderedPage.Contents) == "string" and renderedPage.Contents or ""
     local text = contents:gsub("||", "|")
+    local sourceTruncated
+    text, sourceTruncated = LimitRenderedText(text, renderedByteLimit, renderedLineLimit)
+    renderTruncated = renderTruncated or sourceTruncated
 
     if not layers and renderedPage == page and page.CategoryId then
         local chain, chainError = variableHelpers.CollectCategoryChain(AngryAssign_Categories, page.CategoryId)
@@ -1066,23 +1324,33 @@ function AngryEra:RenderPageContent(page, ctx, options)
     if layoutHelpers and type(layoutHelpers.SourceFromVars) == "function" then
         local layoutSource = layoutHelpers.SourceFromVars(mergedVars)
         if layoutSource then
-            text, hadLayout = layoutHelpers.Expand(text, layoutSource, BuildLayoutProviders(mergedVars))
+            local layoutPlaceholderTruncated
+            local hasLayoutPlaceholder
+            text, layoutPlaceholderTruncated, hasLayoutPlaceholder = LimitLayoutPlaceholders(text)
+            renderTruncated = renderTruncated or layoutPlaceholderTruncated
+            if hasLayoutPlaceholder then
+                text, hadLayout = layoutHelpers.Expand(text, layoutSource, BuildLayoutProviders(mergedVars))
+                text, sourceTruncated = LimitRenderedText(text, renderedByteLimit, renderedLineLimit)
+                renderTruncated = renderTruncated or sourceTruncated
+            end
         end
     end
 
-    if LibMustache then
+    if LibMustache and type(LibMustache.render) == "function" then
         ctx = ctx or {}
         for k, v in pairs(mergedVars) do
             ctx[k] = v
         end
 
-        local success, result = pcall(LibMustache.render, text, ctx)
-        if success then
-            text = result
-        end
+        local mustacheTruncated
+        text, mustacheTruncated = RenderMustacheBounded(text, ctx, renderedByteLimit, renderedLineLimit)
+        renderTruncated = renderTruncated or mustacheTruncated
     end
 
-    return text, mergedVars, variableError, renderedPage, layers, hadPriority or hadLayout
+    if renderTruncated then
+        variableError = variableError or RENDER_OUTPUT_TOO_LARGE
+    end
+    return text, mergedVars, variableError, renderedPage, layers, hadPriority or hadLayout, renderTruncated
 end
 
 local ACTIVE_CONTEXT_UNAVAILABLE = {
@@ -1120,13 +1388,21 @@ end
 -- @treturn string|nil variableError
 -- @treturn table renderedPage Exact page record used for rendering.
 -- @treturn table ancestorVariableLayers Exact root-to-parent variable layers used for rendering.
+-- @treturn boolean rosterReactive Whether the render depends on live roster state.
+-- @treturn boolean renderTruncated Whether a render budget was reached.
 function AngryEra:RenderPageWithActiveFallback(page, ctx)
-    local renderedText, mergedVars, variableError, renderedPage, ancestorVariableLayers, hadPriority =
+    local renderedText, mergedVars, variableError, renderedPage, ancestorVariableLayers, rosterReactive, renderTruncated =
         self:RenderPageContent(page, ctx, { UseActiveDisplayContext = true })
     if ACTIVE_CONTEXT_UNAVAILABLE[variableError] and CanRenderPageLocally(self, page) then
         return self:RenderPageContent(page, ctx)
     end
-    return renderedText, mergedVars, variableError, renderedPage, ancestorVariableLayers, hadPriority
+    return renderedText,
+        mergedVars,
+        variableError,
+        renderedPage,
+        ancestorVariableLayers,
+        rosterReactive,
+        renderTruncated
 end
 
 --- Applies lightweight markdown transformations used by the display layer.
@@ -1159,6 +1435,65 @@ function AngryEra:ProcessMarkdown(text)
     return text
 end
 
+-- Adds only the visible portion of a rendered note. Upward displays retain a
+-- fixed-size ring of the final lines; downward displays stop after the first
+-- fixed-size window. This mirrors the ScrollingMessageFrame's retention while
+-- avoiding a table proportional to the rendered note.
+local function AddVisibleDisplayMessages(displayText, text, directionUp, renderTruncated)
+    local lines = {}
+    local totalLines = 0
+    local cursor = 1
+    local finished = false
+
+    while not finished do
+        local newline = text:find("\n", cursor, true)
+        local line
+        if newline then
+            line = text:sub(cursor, newline - 1)
+            cursor = newline + 1
+        else
+            line = text:sub(cursor)
+            finished = true
+        end
+
+        totalLines = totalLines + 1
+        if directionUp then
+            lines[((totalLines - 1) % DISPLAY_VISIBLE_LINE_LIMIT) + 1] = line
+        elseif totalLines <= DISPLAY_VISIBLE_LINE_LIMIT then
+            lines[totalLines] = line
+            if totalLines == DISPLAY_VISIBLE_LINE_LIMIT then
+                finished = true
+            end
+        end
+    end
+
+    local visibleLineCount = math.min(totalLines, DISPLAY_VISIBLE_LINE_LIMIT)
+    if not directionUp and renderTruncated and visibleLineCount == DISPLAY_VISIBLE_LINE_LIMIT then
+        local markerVisible = false
+        for index = 1, visibleLineCount do
+            if lines[index]:find("[AngryEra: display truncated]", 1, true) then
+                markerVisible = true
+                break
+            end
+        end
+        if not markerVisible then
+            lines[visibleLineCount] = DISPLAY_TRUNCATION_MARKER
+        end
+    end
+
+    if directionUp then
+        local firstSlot = totalLines > DISPLAY_VISIBLE_LINE_LIMIT and (totalLines % DISPLAY_VISIBLE_LINE_LIMIT) + 1 or 1
+        for offset = 0, visibleLineCount - 1 do
+            local slot = ((firstSlot + offset - 1) % DISPLAY_VISIBLE_LINE_LIMIT) + 1
+            displayText:AddMessage(lines[slot] == "" and " " or lines[slot])
+        end
+    else
+        for index = visibleLineCount, 1, -1 do
+            displayText:AddMessage(lines[index] == "" and " " or lines[index])
+        end
+    end
+end
+
 --- Rebuilds and draws the active display page.
 function AngryEra:UpdateDisplayed()
     if not self.display_text then
@@ -1168,6 +1503,7 @@ function AngryEra:UpdateDisplayed()
     local page = AngryAssign_Pages[displayedId]
     if not page then
         self._displayedHasPriority = false
+        self._displayRenderDiagnostic = nil
         self.display_text:Clear()
         self:UpdateBackdrop()
         ClearDisplayAutoHideContent(self)
@@ -1208,7 +1544,7 @@ function AngryEra:UpdateDisplayed()
     local highlightHex = self:GetConfig("highlightColor")
 
     -- Mustache Templating & Merging
-    local renderedText, mergedVars, variableError, renderedPage, ancestorVariableLayers, hadPriority =
+    local renderedText, mergedVars, variableError, renderedPage, ancestorVariableLayers, hadPriority, renderTruncated =
         self:RenderPageWithActiveFallback(page, ctx)
     self._displayedHasPriority = hadPriority == true
     local text = renderedText or page.Contents or ""
@@ -1282,27 +1618,19 @@ function AngryEra:UpdateDisplayed()
         end)
     end
 
-    -- Render. Lines are collected through gmatch because strsplit returns
-    -- every piece at once and errors on newline-heavy pages.
-    self.display_text:Clear()
-    local lines = {}
-    for line in (text .. "\n"):gmatch("([^\n]*)\n") do
-        table.insert(lines, line)
+    local finalTextTruncated
+    text, finalTextTruncated = LimitRenderedText(text, DISPLAY_RENDERED_BYTE_LIMIT, DISPLAY_RENDERED_LINE_LIMIT)
+    renderTruncated = renderTruncated or finalTextTruncated
+    if renderTruncated then
+        text = AppendTruncationMarker(text, DISPLAY_RENDERED_BYTE_LIMIT, DISPLAY_RENDERED_LINE_LIMIT)
+        variableError = variableError or RENDER_OUTPUT_TOO_LARGE
+        self._displayRenderDiagnostic = RENDER_OUTPUT_TOO_LARGE
+    else
+        self._displayRenderDiagnostic = nil
     end
-    local lines_count = #lines
 
-    for i = 1, lines_count do
-        local line
-        if AngryAssign_State.directionUp then
-            line = lines[i]
-        else
-            line = lines[lines_count - i + 1]
-        end
-        if line == "" then
-            line = " "
-        end
-        self.display_text:AddMessage(line)
-    end
+    self.display_text:Clear()
+    AddVisibleDisplayMessages(self.display_text, text, AngryAssign_State.directionUp == true, renderTruncated)
 
     local generation = self._displayLifecycleGeneration
     C_Timer.After(0.01, function()
@@ -1322,6 +1650,7 @@ function AngryEra:UpdateDisplayed()
                 MergedVariables = mergedVars,
                 AncestorVariableLayers = ancestorVariableLayers,
                 VariableError = variableError,
+                RenderDiagnostic = self._displayRenderDiagnostic,
             })
         end
     end

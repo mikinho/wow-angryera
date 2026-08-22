@@ -136,6 +136,22 @@ assert(
     layoutText == "Main: Zed",
     "display layout expansion should canonicalize short/full roster names and never render one player twice"
 )
+
+local layoutExpansionLimit = AngryEra.utils.display.Limits.LayoutExpansions
+local repeatedLayoutText, _, repeatedLayoutError, _, _, _, repeatedLayoutTruncated = AngryEra:RenderPageContent({
+    Contents = string.rep("{layout}\n", layoutExpansionLimit + 100),
+    Vars = "$LAYOUT=Main/1: Zed, *MAGE",
+}, {})
+local renderedLayoutCount = 0
+for _ in repeatedLayoutText:gmatch("Main: Zed") do
+    renderedLayoutCount = renderedLayoutCount + 1
+end
+assert(repeatedLayoutError == "rendered-output-too-large", "excess layout placeholders should be diagnosable")
+assert(repeatedLayoutTruncated == true, "excess layout placeholders should report truncation")
+assert(
+    renderedLayoutCount == layoutExpansionLimit,
+    "layout expansion should stop at its explicit per-render placeholder budget"
+)
 layoutRoster = {}
 
 local chain = assert(variableHelpers.CollectCategoryChain(AngryAssign_Categories, 3))
@@ -368,6 +384,26 @@ assert(
         and lastNotificationContext.VariableError == "missing-category"
         and lastNotificationContext.MergedVariables["$TANKS"] == "Tank",
     "a page-only fallback must carry its hierarchy failure so destructive automation can fail closed"
+)
+
+AngryEra.core = {
+    isClassic = true,
+    isClassicTBC = false,
+    isClassicWrath = false,
+}
+AngryEra.utils.tags.ChatOutputClassMap = {}
+AngryEra.utils.tags.UtilityChatData = {}
+AngryEra.utils.tags.UtilityChatMap = {}
+assert(loadfile("modules/chat_output.lua"))("AngryEra", app)
+
+local exportOutput = AngryEra:ProcessPageForOutput({
+    Name = "Amplified Export",
+    Contents = string.rep("{{VALUE}}", 20),
+    Vars = "VALUE=" .. string.rep("x", 4000),
+})
+assert(
+    exportOutput:sub(-#"[AngryEra: output truncated]") == "[AngryEra: output truncated]",
+    "Output export must surface the real renderer's budget instead of silently copying partial text"
 )
 
 print("Display inheritance tests passed.")
