@@ -64,6 +64,7 @@ local ACECOMM_ESCAPE = "\004"
 
 local protocolSession
 local boundDisplayAuthority
+local displayRecovery = {}
 local delegation = {
     Control = nil,
     ControlLeader = nil,
@@ -3354,6 +3355,39 @@ local function InvalidatePendingDisplayRequestsForAuthority(auth, reference)
     end
 end
 
+function displayRecovery.PendingRecoveryOrdinal(record)
+    if type(record.RecoveryOrdinal) == "number" then
+        return record.RecoveryOrdinal
+    end
+    return record.CreatedOrdinal
+end
+
+-- DISPLAY_REQUEST retries are latest-wins only after one of their correlated
+-- response legs is accepted. Retire older recovery generations for the same
+-- target while preserving this request's other leg and any request sent later.
+function displayRecovery.InvalidateOlderPendingDisplayRecoveries(messageId, current)
+    local targetKey = current and current.TargetKey
+    local recoveryOrdinal = current and displayRecovery.PendingRecoveryOrdinal(current)
+    if type(targetKey) ~= "string" or type(recoveryOrdinal) ~= "number" then
+        return
+    end
+
+    for pendingId, pending in pairs(pendingDisplayRequests) do
+        if
+            pendingId ~= messageId
+            and pending.TargetKey == targetKey
+            and displayRecovery.PendingRecoveryOrdinal(pending) < recoveryOrdinal
+        then
+            pendingDisplayRequests[pendingId] = nil
+        end
+    end
+    for pendingId, pending in pairs(pendingPageRequests) do
+        if pending.TargetKey == targetKey and displayRecovery.PendingRecoveryOrdinal(pending) < recoveryOrdinal then
+            pendingPageRequests[pendingId] = nil
+        end
+    end
+end
+
 local function PendingPageRequestAuthorityMatches(pending, auth)
     return pending.TargetKey == NormalizePlayerKey(auth.Sender)
         and pending.SenderInstallationId == auth.SenderInstallationId
@@ -4925,8 +4959,41 @@ function AngryEra:SendProtocolDisplayRequest(target)
     if not remembered then
         return false, rememberError
     end
-    pendingDisplayRequests[messageId].ExpiresAt = now + ACTIVE_PAGE_CORRELATION_TTL_SECONDS
+    local pending = pendingDisplayRequests[messageId]
+    pending.RecoveryOrdinal = pending.CreatedOrdinal
+    pending.ExpiresAt = now + ACTIVE_PAGE_CORRELATION_TTL_SECONDS
     return true, messageId
+end
+
+-- Exact page retries inherit their triggering display-recovery generation. If
+-- its DISPLAY_REQUEST leg is complete, recover the ordinal from a sibling.
+function displayRecovery.PageRequestRecoveryOrdinal(displayEnvelope, targetKey, messageId)
+    local displayRequest = displayEnvelope.ReplyTo and pendingDisplayRequests[displayEnvelope.ReplyTo] or nil
+    if
+        displayRequest
+        and displayRequest.TargetKey == targetKey
+        and (
+            displayRequest.SenderInstallationId == nil
+            or (
+                displayRequest.SenderInstallationId == displayEnvelope.SenderInstallationId
+                and displayRequest.SenderSessionId == displayEnvelope.SenderSessionId
+            )
+        )
+    then
+        return displayRecovery.PendingRecoveryOrdinal(displayRequest)
+    end
+
+    for pendingId, pending in pairs(pendingPageRequests) do
+        if
+            pendingId ~= messageId
+            and pending.DisplayMessageId == displayEnvelope.MessageId
+            and pending.TargetKey == targetKey
+            and pending.SenderInstallationId == displayEnvelope.SenderInstallationId
+            and pending.SenderSessionId == displayEnvelope.SenderSessionId
+        then
+            return displayRecovery.PendingRecoveryOrdinal(pending)
+        end
+    end
 end
 
 --- Whispers an exact page request correlated to a received DISPLAY.
@@ -4972,6 +5039,7 @@ function AngryEra:SendProtocolPageRequest(target, displayEnvelope, reference)
         Revision = reference.Revision,
         RevisionId = reference.RevisionId,
         ContextRevisionId = reference.ContextRevisionId,
+        DisplayMessageId = displayEnvelope.MessageId,
         DisplayPayload = {
             Displayed = true,
             SyncId = reference.SyncId,
@@ -4983,7 +5051,10 @@ function AngryEra:SendProtocolPageRequest(target, displayEnvelope, reference)
     if not remembered then
         return false, rememberError
     end
-    pendingPageRequests[messageId].ExpiresAt = now + ACTIVE_PAGE_CORRELATION_TTL_SECONDS
+    local pending = pendingPageRequests[messageId]
+    pending.RecoveryOrdinal = displayRecovery.PageRequestRecoveryOrdinal(displayEnvelope, targetKey, messageId)
+        or pending.CreatedOrdinal
+    pending.ExpiresAt = now + ACTIVE_PAGE_CORRELATION_TTL_SECONDS
     return true, messageId
 end
 
@@ -5626,6 +5697,7 @@ function AngryEra:HandleProtocolDisplay(auth, _, envelope)
         if pending then
             BindDisplayRequest(pending, auth, ReferenceFromPayload("DISPLAY", envelope.Payload))
             pending.DisplayReceived = true
+            displayRecovery.InvalidateOlderPendingDisplayRecoveries(envelope.ReplyTo, pending)
             if
                 not envelope.Payload.Displayed
                 or pending.PageUpsertReceived
@@ -5713,6 +5785,7 @@ function AngryEra:HandleProtocolPageUpsert(auth, channel, envelope, correlationK
         if displayPending then
             BindDisplayRequest(displayPending, auth, reference)
             displayPending.PageUpsertReceived = true
+            displayRecovery.InvalidateOlderPendingDisplayRecoveries(envelope.ReplyTo, displayPending)
             if displayPending.DisplayReceived then
                 pendingDisplayRequests[envelope.ReplyTo] = nil
             end

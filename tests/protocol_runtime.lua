@@ -3816,6 +3816,268 @@ function AngryEra:RunAuthorityTenureTests()
     end
 
     do
+        -- Display recovery retries may overlap. Once a newer request's DISPLAY
+        -- is accepted, an older request must lose bootstrap privilege even when
+        -- its delayed page is still correlated to the same authority session.
+        local overlapSession = "leader-b-overlapping-requests"
+        RequestAndBind("Beta-Realm", installationB, overlapSession, 10)
+        local currentReference = {
+            SyncId = installationB .. ":page:89",
+            Revision = 2,
+            RevisionId = "fcs32:89898982",
+            ContextRevisionId = "fcs32:89898983",
+        }
+        local currentPage = BuildRemoteEnvelope(
+            overlapSession,
+            "PAGE_UPSERT",
+            PageUpsert(currentReference, installationB, "Beta-Realm"),
+            {
+                InstallationId = installationB,
+                Sequence = 11,
+            }
+        )
+        local currentPageAccepted, currentPageResult =
+            self:ReceiveProtocolMessage(protocol.PAGE_PREFIX, currentPage, "RAID", "Beta-Realm")
+        assert(currentPageAccepted, currentPageResult)
+
+        local olderRequestSent, olderRequestId = self:SendProtocolDisplayRequest("Beta-Realm")
+        assert(olderRequestSent, olderRequestId)
+        local newerRequestSent, newerRequestId = self:SendProtocolDisplayRequest("Beta-Realm")
+        assert(newerRequestSent, newerRequestId)
+        local futureRequestSent, futureRequestId = self:SendProtocolDisplayRequest("Beta-Realm")
+        assert(futureRequestSent, futureRequestId)
+        local staleReference = {
+            SyncId = currentReference.SyncId,
+            Revision = 1,
+            RevisionId = "fcs32:89898980",
+            ContextRevisionId = "fcs32:89898981",
+        }
+        local delayedOlderPage = BuildRemoteEnvelope(
+            overlapSession,
+            "PAGE_UPSERT",
+            PageUpsert(staleReference, installationB, "Beta-Realm"),
+            {
+                InstallationId = installationB,
+                ReplyTo = olderRequestId,
+                Sequence = 12,
+            }
+        )
+        local newerDisplay = BuildRemoteEnvelope(overlapSession, "DISPLAY", {
+            Displayed = true,
+            SyncId = currentReference.SyncId,
+            Revision = currentReference.Revision,
+            RevisionId = currentReference.RevisionId,
+            ContextRevisionId = currentReference.ContextRevisionId,
+            PageFollows = true,
+            ActivePageChanges = true,
+        }, {
+            InstallationId = installationB,
+            ReplyTo = newerRequestId,
+            Sequence = 13,
+        })
+        local futureDisplay = BuildRemoteEnvelope(overlapSession, "DISPLAY", {
+            Displayed = false,
+            ActivePageChanges = true,
+        }, {
+            InstallationId = installationB,
+            ReplyTo = futureRequestId,
+            Sequence = 14,
+        })
+        local newerDisplayAccepted, newerDisplayResult =
+            self:ReceiveProtocolMessage(protocol.DISPLAY_PREFIX, newerDisplay, "WHISPER", "Beta-Realm")
+        assert(newerDisplayAccepted and not newerDisplayResult.RequestNeeded, newerDisplayResult)
+
+        local callsBeforeDelayedPage = #activeCalls
+        local delayedAccepted, delayedError =
+            self:ReceiveProtocolMessage(protocol.PAGE_PREFIX, delayedOlderPage, "WHISPER", "Beta-Realm")
+        AssertError(
+            delayedAccepted,
+            delayedError,
+            "uncorrelated-reply",
+            "an older display-request page after a newer correlated display"
+        )
+        assert(#activeCalls == callsBeforeDelayedPage, "the older recovery page must not reach active storage")
+        assert(
+            knownActivePages[currentReference.SyncId].Revision == currentReference.Revision,
+            "the older recovery page must not roll current same-session storage back"
+        )
+        local futureDisplayAccepted, futureDisplayResult =
+            self:ReceiveProtocolMessage(protocol.DISPLAY_PREFIX, futureDisplay, "WHISPER", "Beta-Realm")
+        assert(futureDisplayAccepted and not futureDisplayResult.Displayed, futureDisplayResult)
+        self:ResetProtocolPeers()
+    end
+
+    do
+        -- An exact PAGE_REQUEST inherits the DISPLAY_REQUEST generation that
+        -- caused it. A newer display-recovery page must retire that child even
+        -- when its numeric revision is lower and the child was sent later.
+        local overlapSession = "leader-b-overlapping-page-child"
+        RequestAndBind("Beta-Realm", installationB, overlapSession, 20)
+        local olderRequestSent, olderRequestId = self:SendProtocolDisplayRequest("Beta-Realm")
+        assert(olderRequestSent, olderRequestId)
+        local newerRequestSent, newerRequestId = self:SendProtocolDisplayRequest("Beta-Realm")
+        assert(newerRequestSent, newerRequestId)
+        sentMessages = {}
+
+        local olderReference = {
+            SyncId = installationB .. ":page:87",
+            Revision = 3,
+            RevisionId = "fcs32:87878785",
+            ContextRevisionId = "fcs32:87878786",
+        }
+        local olderDisplay = BuildRemoteEnvelope(overlapSession, "DISPLAY", {
+            Displayed = true,
+            SyncId = olderReference.SyncId,
+            Revision = olderReference.Revision,
+            RevisionId = olderReference.RevisionId,
+            ContextRevisionId = olderReference.ContextRevisionId,
+            ActivePageChanges = true,
+        }, {
+            InstallationId = installationB,
+            ReplyTo = olderRequestId,
+            Sequence = 21,
+        })
+        local newerReference = {
+            SyncId = olderReference.SyncId,
+            Revision = 2,
+            RevisionId = "fcs32:87878783",
+            ContextRevisionId = "fcs32:87878784",
+        }
+        local newerPage = BuildRemoteEnvelope(
+            overlapSession,
+            "PAGE_UPSERT",
+            PageUpsert(newerReference, installationB, "Beta-Realm"),
+            {
+                InstallationId = installationB,
+                ReplyTo = newerRequestId,
+                Sequence = 22,
+            }
+        )
+        local olderDisplayAccepted, olderDisplayResult =
+            self:ReceiveProtocolMessage(protocol.DISPLAY_PREFIX, olderDisplay, "WHISPER", "Beta-Realm")
+        assert(
+            olderDisplayAccepted and olderDisplayResult.RequestNeeded and olderDisplayResult.RequestSent,
+            olderDisplayResult
+        )
+        local exactPageRequest =
+            assert(FindSentEnvelope("PAGE_REQUEST"), "the older missing display should create an exact page request")
+
+        local newerPageAccepted, newerPageResult =
+            self:ReceiveProtocolMessage(protocol.PAGE_PREFIX, newerPage, "WHISPER", "Beta-Realm")
+        assert(newerPageAccepted, newerPageResult)
+        local delayedExactPage = BuildRemoteEnvelope(
+            overlapSession,
+            "PAGE_UPSERT",
+            PageUpsert(olderReference, installationB, "Beta-Realm"),
+            {
+                InstallationId = installationB,
+                ReplyTo = exactPageRequest.MessageId,
+                Sequence = 23,
+            }
+        )
+        local callsBeforeExactPage = #activeCalls
+        local exactPageAccepted, exactPageError =
+            self:ReceiveProtocolMessage(protocol.PAGE_PREFIX, delayedExactPage, "WHISPER", "Beta-Realm")
+        AssertError(
+            exactPageAccepted,
+            exactPageError,
+            "uncorrelated-reply",
+            "an exact page child from an older display-recovery generation"
+        )
+        assert(#activeCalls == callsBeforeExactPage, "the superseded exact page must not reach active storage")
+        assert(
+            knownActivePages[newerReference.SyncId].Revision == newerReference.Revision,
+            "the exact page child must not roll the newer recovery snapshot forward again"
+        )
+        self:ResetProtocolPeers()
+    end
+
+    do
+        -- A page-first response may bind a freshly reloaded leader session.
+        -- Accepting the newer local recovery generation must retire an older
+        -- target-only request before its delayed page can bind the old session.
+        local olderRequestSent, olderRequestId = self:SendProtocolDisplayRequest("Beta-Realm")
+        assert(olderRequestSent, olderRequestId)
+        local newerRequestSent, newerRequestId = self:SendProtocolDisplayRequest("Beta-Realm")
+        assert(newerRequestSent, newerRequestId)
+        local oldSessionReference = {
+            SyncId = installationB .. ":page:88",
+            Revision = 1,
+            RevisionId = "fcs32:88888881",
+            ContextRevisionId = "fcs32:88888882",
+        }
+        local newSessionReference = {
+            SyncId = oldSessionReference.SyncId,
+            Revision = 2,
+            RevisionId = "fcs32:88888883",
+            ContextRevisionId = "fcs32:88888884",
+        }
+        local oldSessionPage = BuildRemoteEnvelope(
+            "leader-b-overlap-old",
+            "PAGE_UPSERT",
+            PageUpsert(oldSessionReference, installationB, "Beta-Realm"),
+            {
+                InstallationId = installationB,
+                ReplyTo = olderRequestId,
+                Sequence = 10,
+            }
+        )
+        local newSessionPage = BuildRemoteEnvelope(
+            "leader-b-overlap-new",
+            "PAGE_UPSERT",
+            PageUpsert(newSessionReference, installationB, "Beta-Realm"),
+            {
+                InstallationId = installationB,
+                ReplyTo = newerRequestId,
+                Sequence = 1,
+            }
+        )
+        local newSessionDisplay = BuildRemoteEnvelope("leader-b-overlap-new", "DISPLAY", {
+            Displayed = true,
+            SyncId = newSessionReference.SyncId,
+            Revision = newSessionReference.Revision,
+            RevisionId = newSessionReference.RevisionId,
+            ContextRevisionId = newSessionReference.ContextRevisionId,
+            PageFollows = true,
+            ActivePageChanges = true,
+        }, {
+            InstallationId = installationB,
+            ReplyTo = newerRequestId,
+            Sequence = 2,
+        })
+        local newSessionAccepted, newSessionResult =
+            self:ReceiveProtocolMessage(protocol.PAGE_PREFIX, newSessionPage, "WHISPER", "Beta-Realm")
+        assert(newSessionAccepted, newSessionResult)
+        assert(
+            self:GetProtocolDisplayAuthority().SenderSessionId == "leader-b-overlap-new",
+            "the newer page-first recovery should bind its exact authority session"
+        )
+
+        local callsBeforeOldSession = #activeCalls
+        local oldSessionAccepted, oldSessionError =
+            self:ReceiveProtocolMessage(protocol.PAGE_PREFIX, oldSessionPage, "WHISPER", "Beta-Realm")
+        AssertError(
+            oldSessionAccepted,
+            oldSessionError,
+            "uncorrelated-reply",
+            "an older display-request page from the prior authority session"
+        )
+        assert(#activeCalls == callsBeforeOldSession, "the prior-session page must not reach active storage")
+        assert(
+            self:GetProtocolDisplayAuthority().SenderSessionId == "leader-b-overlap-new"
+                and knownActivePages[newSessionReference.SyncId].Revision == newSessionReference.Revision,
+            "the delayed prior-session page must not rebind authority or roll storage back"
+        )
+        local pairedDisplayAccepted, pairedDisplayResult =
+            self:ReceiveProtocolMessage(protocol.DISPLAY_PREFIX, newSessionDisplay, "WHISPER", "Beta-Realm")
+        assert(
+            pairedDisplayAccepted and not pairedDisplayResult.RequestNeeded,
+            "retiring older generations must preserve the accepted request's paired display leg"
+        )
+        self:ResetProtocolPeers()
+    end
+
+    do
         -- A fresh correlated page can be the first reply after a hard follower
         -- reset. Its sequence becomes the authority bootstrap floor, so an old
         -- queued group DISPLAY from the same exact leader process cannot roll
