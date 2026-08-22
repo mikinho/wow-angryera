@@ -44,6 +44,8 @@ function AngryEra_OutputDisplayed()
     return AngryEra:OutputDisplayed()
 end
 
+local SanitizeUntrustedChatText
+
 local function ResolveChatOutputTag(self, page, tagContent, preserveRaidTargetTags)
     local normalizedTag = tagContent:lower()
     local raidTargetTag = RaidTargetChatMap[normalizedTag]
@@ -55,7 +57,7 @@ local function ResolveChatOutputTag(self, page, tagContent, preserveRaidTargetTa
     end
 
     if normalizedTag == "page" then
-        return page.Name or ""
+        return SanitizeUntrustedChatText(page.Name or "")
     end
 
     local lowerTag = "{" .. normalizedTag .. "}"
@@ -139,6 +141,10 @@ local function StripUiEscapes(text)
     return (text:gsub("|", ""))
 end
 
+SanitizeUntrustedChatText = function(text)
+    return StripUiEscapes(StripChatOutputColors(text))
+end
+
 local function RenderPageOutput(self, page, options)
     if not page then
         return ""
@@ -152,7 +158,7 @@ local function RenderPageOutput(self, page, options)
     renderedPage = renderedPage or page
 
     if options.SanitizeUiEscapes then
-        output = StripUiEscapes(StripChatOutputColors(output))
+        output = SanitizeUntrustedChatText(output)
     end
 
     output = output:gsub("{(.-)}", function(tagContent)

@@ -104,6 +104,25 @@ assert(
     "chat output must keep pasted link names while dropping every other escape and leftover pipe"
 )
 
+local sanitizedPageNameOutput = AngryEra:RenderPageForChatOutput({
+    Name = "|Hitem:123|h[Injected Link]|h |T133784:16|t ||tail",
+    Contents = "{page}",
+})
+assert(
+    sanitizedPageNameOutput == "[Injected Link]  tail",
+    "the page tag must not reintroduce UI escapes after content sanitization"
+)
+
+local sanitizedActivePageNameOutput = AngryEra:RenderPageForChatOutput({
+    Name = "Stored Page",
+    Contents = "{page}",
+    ActiveSnapshot = {
+        Name = "|Aatlas:16:16|a Active ||Page",
+        Contents = "{page}",
+    },
+}, true)
+assert(sanitizedActivePageNameOutput == " Active Page", "the page tag must sanitize the exact active snapshot name")
+
 local spellOutput = AngryEra:RenderPageForChatOutput({
     Name = "Spell Page",
     Contents = "{spell 116} |Tbad|t",
