@@ -4279,6 +4279,25 @@ end
 
 local AngryEra_Title = AngryEra.Title
 
+--- Installs Delete handling on the page tree without changing propagation per key.
+-- Keyboard propagation is persistent and cannot be safely restored after combat
+-- lockdown begins. Keeping it enabled prevents a handled Delete from trapping
+-- action bindings if combat starts before the next tree keypress.
+local function AttachTreeKeyboardHandler(treeFrame)
+    treeFrame:EnableKeyboard(true)
+    treeFrame:SetPropagateKeyboardInput(true)
+    treeFrame:SetScript("OnKeyDown", function(_, key)
+        if key ~= "DELETE" then
+            return
+        end
+        local selectedId = AngryEra:SelectedId()
+        if selectedId and selectedId > 0 then
+            AngryEra_DeletePage(selectedId)
+        end
+    end)
+end
+layoutEditor.AttachTreeKeyboardHandler = AttachTreeKeyboardHandler
+
 function AngryEra:CreateWindow()
     local window = AceGUI:Create("Frame")
     window:SetTitle(AngryEra_Title)
@@ -4377,24 +4396,7 @@ function AngryEra:CreateWindow()
     end)
 
     -- Enable delete key for tree
-    tree.treeframe:EnableKeyboard(true)
-    tree.treeframe:SetPropagateKeyboardInput(true)
-    tree.treeframe:SetScript("OnKeyDown", function(treeFrame, key)
-        local handled = false
-        if key == "DELETE" then
-            local selectedId = AngryEra:SelectedId()
-            if selectedId and selectedId > 0 then
-                AngryEra_DeletePage(selectedId)
-                handled = true
-            end
-        end
-        -- Propagation must be restored on every keypress or the tree keeps
-        -- swallowing keyboard input; the call is protected during combat, so
-        -- leave the current state untouched there.
-        if not InCombatLockdown() then
-            treeFrame:SetPropagateKeyboardInput(not handled)
-        end
-    end)
+    AttachTreeKeyboardHandler(tree.treeframe)
 
     local text = AceGUI:Create("MultiLineEditBox")
     text:SetLabel(nil)
