@@ -210,7 +210,6 @@ local amplifiedExportOutput = AngryEra:ProcessPageForOutput({
     Name = "Amplified Export Page",
     Contents = string.rep("{spell 116}", 1600),
 })
-AngryEra.utils.helpers.GetSpellLink = ordinarySpellLink
 local _, amplifiedExportOpenLinks = amplifiedExportOutput:gsub("|H", "")
 local _, amplifiedExportLinkDelimiters = amplifiedExportOutput:gsub("|h", "")
 assert(
@@ -222,6 +221,19 @@ assert(
     amplifiedExportLinkDelimiters == amplifiedExportOpenLinks * 2,
     "making room for the export truncation marker must drop a whole generated hyperlink"
 )
+
+local malformedBoundaryExport = AngryEra:ProcessPageForOutput({
+    Name = "Malformed Boundary Export Page",
+    Contents = string.rep("{spell 116}", 1559) .. "|Hbad|h" .. string.rep("{spell 116}", 2),
+})
+local _, malformedBoundaryOpenLinks = malformedBoundaryExport:gsub("|Hspell:116|h%[", "")
+local _, malformedBoundaryClosedLinks = malformedBoundaryExport:gsub("%]|h", "")
+assert(
+    malformedBoundaryExport:sub(-#"[AngryEra: output truncated]") == "[AngryEra: output truncated]"
+        and malformedBoundaryOpenLinks == malformedBoundaryClosedLinks,
+    "malformed authored escapes must not influence generated hyperlink truncation boundaries"
+)
+AngryEra.utils.helpers.GetSpellLink = ordinarySpellLink
 
 local lineBoundExportOutput = AngryEra:ProcessPageForOutput({
     Name = "Line-bound Export Page",

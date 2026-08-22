@@ -80,7 +80,7 @@ local function Utf8SafePrefix(text, byteLimit)
     return text:sub(1, cut)
 end
 
-local function LimitOutputText(text, byteLimit, lineLimit, preserveHyperlinks)
+local function LimitOutputText(text, byteLimit, lineLimit, atomicRanges)
     local allowedLength = math.min(#text, math.max(0, byteLimit))
     local maximumLineBreaks = math.max(0, lineLimit - 1)
     local lineBreakCount = 0
@@ -98,30 +98,20 @@ local function LimitOutputText(text, byteLimit, lineLimit, preserveHyperlinks)
         searchFrom = newline + 1
     end
     local prefix = Utf8SafePrefix(text, allowedLength)
-    if preserveHyperlinks ~= true or #prefix == #text then
+    if type(atomicRanges) ~= "table" or #prefix == #text then
         return prefix
     end
 
     local cut = #prefix
-    local cursor = 1
-    while cursor <= cut do
-        local first = text:find("|H", cursor, true)
-        if not first or first > cut then
-            break
-        end
-        local _, openLast = text:find("|h", first + 2, true)
-        local closeFirst
-        local last
-        if openLast then
-            closeFirst, last = text:find("|h", openLast + 1, true)
-        end
-        if not openLast or not closeFirst or not last then
+    for index = 1, #atomicRanges, 2 do
+        local first = atomicRanges[index]
+        local last = atomicRanges[index + 1]
+        if first > cut then
             break
         end
         if last > cut then
             return text:sub(1, first - 1)
         end
-        cursor = last + 1
     end
     return prefix
 end
@@ -405,6 +395,7 @@ local function RenderPageOutput(self, page, options)
     end
 
     local pieces = {}
+    local atomicRanges = outputMode == EXPORT_OUTPUT_MODE and {} or nil
     local outputBytes = 0
     local outputLineBreaks = 0
     local outputByteLimit = outputMode == CHAT_OUTPUT_MODE and MAX_CHAT_PREPROCESS_BYTES or MAX_OUTPUT_RENDERED_BYTES
@@ -438,8 +429,13 @@ local function RenderPageOutput(self, page, options)
 
         if not overflow then
             pieces[#pieces + 1] = piece
+            local first = outputBytes + 1
             outputBytes = outputBytes + #piece
             outputLineBreaks = outputLineBreaks + addedLineBreaks
+            if atomic == true and atomicRanges then
+                atomicRanges[#atomicRanges + 1] = first
+                atomicRanges[#atomicRanges + 1] = outputBytes
+            end
             return true
         end
 
@@ -483,7 +479,7 @@ local function RenderPageOutput(self, page, options)
         cursor = tagLast + 1
     end
 
-    local result = StripChatOutputColors(table.concat(pieces))
+    local result = table.concat(pieces)
     if outputMode == EXPORT_OUTPUT_MODE and preprocessingTruncated then
         result = result:gsub("\n+$", "")
         local separatorBytes = result ~= "" and 1 or 0
@@ -491,7 +487,7 @@ local function RenderPageOutput(self, page, options)
             result,
             MAX_OUTPUT_RENDERED_BYTES - #OUTPUT_TRUNCATION_MARKER - separatorBytes,
             MAX_OUTPUT_RENDERED_LINES - 1,
-            true
+            atomicRanges
         ):gsub("\n+$", "")
         result = result .. (result ~= "" and "\n" or "") .. OUTPUT_TRUNCATION_MARKER
     end
