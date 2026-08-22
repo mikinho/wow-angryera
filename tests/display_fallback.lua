@@ -304,6 +304,16 @@ assert(
     "fallback snapshots should retain the direct-parent identity"
 )
 
+local originalContents = AngryAssign_Pages[2].Contents
+local newlineResultLimitCount = 9000
+AngryAssign_Pages[2].Contents = string.rep("\n", newlineResultLimitCount) .. "result-limit sentinel"
+AngryEra:UpdateDisplayed()
+assert(
+    #rendered == newlineResultLimitCount + 1 and rendered[1] == "result-limit sentinel" and rendered[#rendered] == " ",
+    "newline-heavy pages should render every line without exceeding Lua's multiple-result limit"
+)
+AngryAssign_Pages[2].Contents = originalContents
+
 local eventsBeforeAncestorRename = noteEventCount
 AngryAssign_Categories[3].Name = "Classic Raids"
 AngryEra:UpdateDisplayed()
