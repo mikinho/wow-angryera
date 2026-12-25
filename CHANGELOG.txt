@@ -1,4 +1,6 @@
-## Unreleased
+## v3.4.0-beta3
+
+* Packaging: The addon now uses pinned GitHub libraries and includes the same media widgets, shared media and window handling as v3.3.0. LibCompress now uses r88. Test Legacy sharing with this beta on every participating client.
 
 * New Feature: Shared Page Control now defaults to Automatic. If the current raid leader does not answer the existing bounded display-recovery sequence after about 21 seconds, AngryEra temporarily enables Legacy Assistant Control so any current raid assistant can Send, Clear, navigate, and edit pages; it sends one current-group Legacy display request, and validated leader traffic ends the fallback immediately.
 * New Feature: Added an explicit **Any Raid Assistant (Legacy)** mode. Each accepted assistant display rotates the page publisher to that exact installation/session, while delayed traffic from the displaced publisher cannot roll the active page back.
