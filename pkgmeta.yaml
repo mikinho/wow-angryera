@@ -30,8 +30,8 @@ externals:
     url: svn://svn.wowace.com/wow/ace3/mainline/trunk/AceSerializer-3.0
     tag: latest
   libs/LibCompress:
-    url: svn://svn.wowace.com/wow/libcompress/mainline/trunk
-    tag: latest
+    url: https://github.com/galmok/LibCompress
+    tag: r88-release
   libs/CallbackHandler-1.0:
     url: svn://svn.wowace.com/wow/callbackhandler/mainline/trunk/CallbackHandler-1.0
     tag: latest
@@ -62,6 +62,11 @@ enable-nolib-creation: no
 ignore:
   - README.md
   - CONTRIBUTING.md
+  - libs/LibCompress/AGENTS.md
+  - libs/LibCompress/CHANGELOG.md
+  - libs/LibCompress/ReadMe.md
+  - libs/LibCompress/LibCompressTest
+  - libs/LibCompress/Tools
   - libs/LibDeflate/dev_docs
   - libs/LibDeflate/docs
   - libs/LibDeflate/examples
