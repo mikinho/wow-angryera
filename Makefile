@@ -1,4 +1,4 @@
-.PHONY: docs docs-clean lint lint-syntax lint-style lint-stylua lint-stylua-strict lint-luacheck lint-luacheck-strict test test-luajit test-bounded-deflate test-bounded-deflate-runtimes test-json-regression test-order-regression test-smart-markers test-chat-output test-tag-page-context test-model-updates test-model-delegated-authority test-init-lifecycle test-identity-meta test-entity-identity test-pin-migration test-received-cleanup test-unpinned-wipe test-priority-assignments test-assigned-roles test-layout test-layout-grid test-layout-modal test-editor-keyboard test-raid-layout test-raid-assignments test-page-menu test-category-menu test-tree-pins test-controller-ui test-active-page-network test-permissions test-import-ownership test-import-export-options test-protocol test-protocol-runtime test-delegated-control-runtime test-sync-schema test-sync-active-page test-sync-page-runtime test-sync-revisions test-sync-scopes test-sync-snapshot test-sync-apply test-sync-runtime test-variable-inheritance test-variable-meta test-display-inheritance test-category-serialization test-model-hierarchy-safety test-note-api test-public-api test-display-note-api test-display-autohide test-display-fallback test-legacy-id-migration test-template-load test-auto-markers test-auto-advance check check-strict
+.PHONY: test-packaging docs docs-clean lint lint-syntax lint-style lint-stylua lint-stylua-strict lint-luacheck lint-luacheck-strict test test-luajit test-bounded-deflate test-bounded-deflate-runtimes test-json-regression test-order-regression test-smart-markers test-chat-output test-tag-page-context test-model-updates test-model-delegated-authority test-init-lifecycle test-identity-meta test-entity-identity test-pin-migration test-received-cleanup test-unpinned-wipe test-priority-assignments test-assigned-roles test-layout test-layout-grid test-layout-modal test-editor-keyboard test-raid-layout test-raid-assignments test-page-menu test-category-menu test-tree-pins test-controller-ui test-active-page-network test-permissions test-import-ownership test-import-export-options test-protocol test-protocol-runtime test-delegated-control-runtime test-sync-schema test-sync-active-page test-sync-page-runtime test-sync-revisions test-sync-scopes test-sync-snapshot test-sync-apply test-sync-runtime test-variable-inheritance test-variable-meta test-display-inheritance test-category-serialization test-model-hierarchy-safety test-note-api test-public-api test-display-note-api test-display-autohide test-display-fallback test-legacy-id-migration test-template-load test-auto-markers test-auto-advance check check-strict
 
 LDOC ?= ldoc
 LDOC_CONFIG ?= .ldoc
@@ -11,7 +11,7 @@ STYLUA ?= stylua
 STYLUA_CONFIG ?= .stylua.toml
 LUA_RUN ?= lua
 LUAJIT_RUN ?= luajit
-LUA_FILES := $(shell rg --files -g '*.lua' 2>/dev/null || find . -maxdepth 1 -type f -name '*.lua' -print | sed 's|^\./||')
+LUA_FILES := $(shell rg --files -g '*.lua' -g '!vendor/**' 2>/dev/null || find . -maxdepth 1 -type f -name '*.lua' -print | sed 's|^\./||')
 
 docs:
 	LUA_INIT="@$(LDOC_LUA_INIT)" LUA_INIT_5_5="@$(LDOC_LUA_INIT)" $(LDOC) -c $(LDOC_CONFIG) .
@@ -23,7 +23,7 @@ lint: lint-syntax lint-style lint-stylua lint-luacheck
 
 lint-syntax:
 	@command -v $(LUA) >/dev/null 2>&1 || { echo "Error: $(LUA) not found."; exit 1; }
-	@$(LUA) -p $(LUA_FILES)
+	@$(LUA) -p $(LUA_FILES) $(wildcard vendor/*/*.lua)
 	@echo "Syntax check passed."
 
 lint-style:
@@ -61,11 +61,14 @@ lint-luacheck-strict:
 	@command -v $(LUACHECK) >/dev/null 2>&1 || { echo "Error: $(LUACHECK) not found."; exit 1; }
 	@$(LUACHECK) --config $(LUACHECK_CONFIG) -- $(LUA_FILES)
 
-test: test-bounded-deflate test-json-regression test-order-regression test-smart-markers test-chat-output test-tag-page-context test-model-updates test-model-delegated-authority test-init-lifecycle test-identity-meta test-entity-identity test-pin-migration test-received-cleanup test-unpinned-wipe test-priority-assignments test-assigned-roles test-layout test-layout-grid test-layout-modal test-editor-keyboard test-raid-layout test-raid-assignments test-page-menu test-category-menu test-tree-pins test-controller-ui test-active-page-network test-permissions test-import-ownership test-import-export-options test-protocol test-protocol-runtime test-delegated-control-runtime test-sync-schema test-sync-active-page test-sync-page-runtime test-sync-revisions test-sync-scopes test-sync-snapshot test-sync-apply test-sync-runtime test-variable-inheritance test-variable-meta test-display-inheritance test-category-serialization test-model-hierarchy-safety test-note-api test-public-api test-display-note-api test-display-autohide test-display-fallback test-legacy-id-migration test-template-load test-auto-markers test-auto-advance
+test: test-packaging test-bounded-deflate test-json-regression test-order-regression test-smart-markers test-chat-output test-tag-page-context test-model-updates test-model-delegated-authority test-init-lifecycle test-identity-meta test-entity-identity test-pin-migration test-received-cleanup test-unpinned-wipe test-priority-assignments test-assigned-roles test-layout test-layout-grid test-layout-modal test-editor-keyboard test-raid-layout test-raid-assignments test-page-menu test-category-menu test-tree-pins test-controller-ui test-active-page-network test-permissions test-import-ownership test-import-export-options test-protocol test-protocol-runtime test-delegated-control-runtime test-sync-schema test-sync-active-page test-sync-page-runtime test-sync-revisions test-sync-scopes test-sync-snapshot test-sync-apply test-sync-runtime test-variable-inheritance test-variable-meta test-display-inheritance test-category-serialization test-model-hierarchy-safety test-note-api test-public-api test-display-note-api test-display-autohide test-display-fallback test-legacy-id-migration test-template-load test-auto-markers test-auto-advance
 
 test-luajit:
 	@command -v $(LUAJIT_RUN) >/dev/null 2>&1 || { echo "Error: $(LUAJIT_RUN) not found."; exit 1; }
 	@$(MAKE) --no-print-directory test LUA_RUN=$(LUAJIT_RUN)
+
+test-packaging:
+	@$(LUA_RUN) tests/packaging.lua
 
 test-bounded-deflate:
 	@command -v $(LUA_RUN) >/dev/null 2>&1 || { echo "Error: $(LUA_RUN) not found."; exit 1; }

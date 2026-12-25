@@ -5,68 +5,45 @@ manual-changelog:
   markup-type: markdown
 
 externals:
-  libs/AceAddon-3.0:
-    url: svn://svn.wowace.com/wow/ace3/mainline/trunk/AceAddon-3.0
-    tag: latest
-  libs/AceConfig-3.0:
-    url: svn://svn.wowace.com/wow/ace3/mainline/trunk/AceConfig-3.0
-    tag: latest
-  libs/AceConsole-3.0:
-    url: svn://svn.wowace.com/wow/ace3/mainline/trunk/AceConsole-3.0
-    tag: latest
-  libs/AceEvent-3.0:
-    url: svn://svn.wowace.com/wow/ace3/mainline/trunk/AceEvent-3.0
-    tag: latest
-  libs/AceGUI-3.0:
-    url: svn://svn.wowace.com/wow/ace3/mainline/trunk/AceGUI-3.0
-    tag: latest
-  libs/AceTimer-3.0:
-    url: svn://svn.wowace.com/wow/ace3/mainline/trunk/AceTimer-3.0
-    tag: latest
-  libs/AceComm-3.0:
-    url: svn://svn.wowace.com/wow/ace3/mainline/trunk/AceComm-3.0
-    tag: latest
-  libs/AceSerializer-3.0:
-    url: svn://svn.wowace.com/wow/ace3/mainline/trunk/AceSerializer-3.0
-    tag: latest
+  libs/Ace3:
+    url: https://github.com/WoWUIDev/Ace3
+    tag: Release-r1403
   libs/LibCompress:
     url: https://github.com/galmok/LibCompress
     tag: r88-release
-  libs/CallbackHandler-1.0:
-    url: svn://svn.wowace.com/wow/callbackhandler/mainline/trunk/CallbackHandler-1.0
-    tag: latest
-  libs/LibWindow-1.1:
-    url: svn://svn.wowace.com/wow/libwindow-1-1/mainline/trunk
-    tag: latest
-  libs/LibSharedMedia-3.0:
-    url: svn://svn.wowace.com/wow/libsharedmedia-3-0/mainline/trunk
-    tag: latest
-  libs/AceGUI-3.0-SharedMediaWidgets:
-    url: svn://svn.wowace.com/wow/ace-gui-3-0-shared-media-widgets/mainline/trunk
-    tag: latest
-  libs/LibStub:
-    url: svn://svn.wowace.com/wow/libstub/mainline/trunk
-    tag: latest
   libs/LibMustache:
     url: https://github.com/mikinho/wow-libmustache
-    tag: latest
+    tag: v1.0.0
   libs/LibDropDownMenu:
     url: https://github.com/HizurosWoWAddOns/LibDropDownMenu
-    tag: latest
+    tag: r65
   libs/LibDeflate:
     url: https://github.com/SafeteeWoW/LibDeflate
-    tag: latest
+    tag: 1.0.2-release
 
 enable-nolib-creation: no
 
 ignore:
   - README.md
   - CONTRIBUTING.md
+  - libs/Ace3/Ace3.lua
+  - libs/Ace3/Ace3.toc
+  - libs/Ace3/Bindings.xml
+  - libs/Ace3/README.md
+  - libs/Ace3/changelog.txt
+  - libs/Ace3/tests
+  - libs/Ace3/AceBucket-3.0
+  - libs/Ace3/AceDB-3.0
+  - libs/Ace3/AceDBOptions-3.0
+  - libs/Ace3/AceHook-3.0
+  - libs/Ace3/AceLocale-3.0
+  - libs/Ace3/AceTab-3.0
   - libs/LibCompress/AGENTS.md
   - libs/LibCompress/CHANGELOG.md
   - libs/LibCompress/ReadMe.md
   - libs/LibCompress/LibCompressTest
   - libs/LibCompress/Tools
+  - libs/LibDeflate/*.rockspec
   - libs/LibDeflate/dev_docs
   - libs/LibDeflate/docs
   - libs/LibDeflate/examples
