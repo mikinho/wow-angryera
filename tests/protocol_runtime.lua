@@ -5196,6 +5196,74 @@ function AngryEra:RunLegacyAuthorityTests()
         self:ReceiveProtocolMessage(protocol.DISPLAY_PREFIX, overCapacityResponse, "WHISPER", "Beta-Realm")
     AssertError(accepted, result, "uncorrelated-reply", "legacy responder capacity")
 
+    -- A recovery whisper describes the responder's last page. Its send time
+    -- can be later than a new group selection that the responder hasn't seen.
+    do
+        assert(self:StartProtocolSession("legacy-racing-recovery"))
+        assert(self:MarkProtocolLeaderAddonUnavailable(raidLeader))
+        localDisplayAuthority = false
+        local ok, pendingId = self:SendProtocolLegacyDisplayRequest()
+        assert(ok, pendingId)
+        local clear = BuildRemoteEnvelope("new-group-clear", "DISPLAY", {
+            Displayed = false,
+            LegacyAuthority = true,
+        }, { InstallationId = "ae3i:13:14:15:16", SentAt = tieSentAt + 1100 })
+        assert(self:ReceiveProtocolMessage(protocol.DISPLAY_PREFIX, clear, "RAID", "Gamma-Realm"))
+        local function Reply(id, sequence)
+            local reply = BuildRemoteEnvelope("older-publisher", "DISPLAY", {
+                Displayed = true,
+                LegacyAuthority = true,
+                SyncId = remoteReference.SyncId,
+                Revision = remoteReference.Revision,
+                RevisionId = remoteReference.RevisionId,
+                ContextRevisionId = remoteReference.ContextRevisionId,
+            }, {
+                InstallationId = "ae3i:9:10:11:12",
+                ReplyTo = id,
+                Sequence = sequence,
+                SentAt = tieSentAt + 1100 + sequence,
+            })
+            return self:ReceiveProtocolMessage(protocol.DISPLAY_PREFIX, reply, "WHISPER", "Beta-Realm")
+        end
+        local before = #activeCalls
+        accepted, result = Reply(pendingId, 1)
+        AssertError(accepted, result, "uncorrelated-reply", "recovery predating group clear")
+        assert(#activeCalls == before and self:GetProtocolDisplayAuthority().Sender == "Gamma-Realm")
+        local fresh, freshId = self:SendProtocolLegacyDisplayRequest()
+        assert(fresh and freshId ~= pendingId)
+        assert(Reply(freshId, 2))
+        assert(self:GetProtocolDisplayAuthority().Sender == "Beta-Realm")
+        localDisplayAuthority = true
+        assert(self:SendProtocolDisplay({ Displayed = false }, { LegacyAuthority = true }))
+        local renewed, renewedId = self:SendProtocolLegacyDisplayRequest()
+        assert(renewed and renewedId ~= freshId, "a local group publication must retire old discovery too")
+    end
+
+    do
+        assert(self:StartProtocolSession("legacy-automatic-policy-change"))
+        localDisplayAuthority = false
+        assert(self:MarkProtocolLeaderAddonUnavailable(raidLeader))
+        local assistant = BuildRemoteEnvelope("legacy-policy-publisher", "DISPLAY", {
+            Displayed = false,
+            LegacyAuthority = true,
+        }, { InstallationId = "ae3i:13:14:15:16" })
+        assert(self:ReceiveProtocolMessage(protocol.DISPLAY_PREFIX, assistant, "RAID", "Gamma-Realm"))
+        assert(self:GetProtocolDisplayAuthority().Sender == "Gamma-Realm")
+        local previousRequest = self.SendRequestDisplay
+        local requests = 0
+        self.SendRequestDisplay = function(addon)
+            assert(not addon:GetProtocolDisplayAuthority(), "drop the assistant binding before recovery")
+            requests = requests + 1
+            return true
+        end
+        receiveMode = "leaderOnly"
+        assert(self:ProtocolReceiveModeChanged("standard", receiveMode))
+        assert(requests == 1, "leaving Automatic fallback must request the canonical display")
+        assert(not self:IsProtocolDisplayedSnapshotCanonical())
+        receiveMode = "standard"
+        self.SendRequestDisplay = previousRequest
+    end
+
     assert(self:StartProtocolSession("legacy-rejected-leader-display"))
     localDisplayAuthority = false
     sentMessages = {}

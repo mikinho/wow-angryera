@@ -323,8 +323,14 @@ request, that receiver records the current leader tenure as unavailable and
 enables page-only Legacy authorization. It then broadcasts one
 `LEGACY_DISPLAY_REQUEST` to the current group. Entering forced Legacy on a late
 join or reload sends the same one-shot request. Only the exact currently bound
-Legacy publisher may answer, by whispering `DISPLAY` first and its matching
-`PAGE_UPSERT` when the page is needed. This is negative detection, so
+Legacy publisher may answer with a whispered `DISPLAY`. A cache miss then uses
+the ordinary `PAGE_REQUEST` path. A successful group publication or accepted
+group display retires older Legacy discovery requests, including on a clear.
+Whispers from the same discovery round remain eligible until superseded.
+An offline but identifiable leader starts the same Automatic retry schedule
+without sending whispers until online. A replacement gets a fresh schedule.
+Switching out of Automatic fallback into leader-only mode requests canonical
+state immediately. This is negative detection, so
 "unavailable" may mean missing, disabled, incompatible, offline, or still
 loading rather than proving that the addon is not installed. Any subsequently
 accepted, validated protocol traffic from the actual leader clears the fallback and

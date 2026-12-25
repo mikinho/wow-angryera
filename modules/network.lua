@@ -1118,6 +1118,21 @@ function AngryEra:ResolveDisplayDiscovery()
     return canceled or discarded
 end
 
+-- Keep the leader tenure even when there is no online whisper target.
+-- Never substitute the leader for an unavailable delegated publisher.
+local function OfflineDiscoveryLeader(self)
+    if
+        not IsInRaid()
+        or type(self.GetConfig) ~= "function"
+        or self:GetConfig("receiveMode") ~= "standard"
+        or (type(self.GetDelegatedRaidControl) == "function" and self:GetDelegatedRaidControl())
+        or (type(self.IsLegacyRaidModeActive) == "function" and self:IsLegacyRaidModeActive())
+    then
+        return nil
+    end
+    return self:GetRaidLeader(false)
+end
+
 --- Retries one unanswered current-display request. Attempts are bounded and
 -- re-resolve the online leader so a handoff does not retain a stale target.
 -- @tparam number generation AceTimer generation captured at scheduling time.
@@ -1136,7 +1151,8 @@ function AngryEra:RetryDisplayRequest(generation)
     end
 
     local target = type(self.GetAngryEraAuthority) == "function" and self:GetAngryEraAuthority(true) or nil
-    if SamePlayer(target, PlayerFullName()) then
+    local leader = target or OfflineDiscoveryLeader(self)
+    if SamePlayer(leader, PlayerFullName()) then
         self:CancelDisplayRequestWatchdog()
         if type(self.IsPlayerRaidLeader) == "function" and self:IsPlayerRaidLeader() then
             local restored, result = self:RestoreDisplayAuthority()
@@ -1144,22 +1160,22 @@ function AngryEra:RetryDisplayRequest(generation)
         end
         return true, "local-player-is-authority"
     end
-    if target and not CanReceiveSharedDisplayFrom(self, target) then
+    if leader and not CanReceiveSharedDisplayFrom(self, leader) then
         self:CancelDisplayRequestWatchdog()
         return false, "shared-display-disabled"
     end
 
-    if target and record.Target and not SamePlayer(target, record.Target) then
+    if leader and record.Target and not SamePlayer(leader, record.Target) then
         -- Missing-addon evidence is leader-tenure specific. A replacement
         -- leader receives the full bounded discovery budget instead of
         -- inheriting the predecessor's nearly exhausted watchdog.
         record.Attempts = 0
     end
-    if target then
+    if leader then
         -- Commit the observed tenure even when transport fails. Otherwise a
         -- failed send to a replacement leader would reset Attempts on every
         -- callback and turn the bounded watchdog into an infinite retry loop.
-        record.Target = target
+        record.Target = leader
     end
     record.Attempts = record.Attempts + 1
     local sent
@@ -1758,12 +1774,12 @@ function AngryEra:SendDisplayMessage(id, legacyTakeover)
     return sent, result, true
 end
 
---- Requests the current display from the online raid/party leader.
+--- Requests the current display or schedules discovery for an offline raid leader.
 -- Normal discovery installs a bounded response watchdog. Callers that already
 -- own a recovery timer may suppress it to avoid duplicate retry loops.
 -- @tparam[opt=false] boolean suppressWatchdog
--- @treturn boolean sent
--- @treturn string|nil messageIdOrError
+-- @treturn boolean sentOrScheduled
+-- @treturn string|nil messageIdOrStatus
 function AngryEra:SendRequestDisplay(suppressWatchdog)
     if not IsGrouped() then
         if suppressWatchdog ~= true then
@@ -1776,6 +1792,8 @@ function AngryEra:SendRequestDisplay(suppressWatchdog)
     if not target and type(self.GetDelegatedRaidControl) == "function" and self:GetDelegatedRaidControl() then
         target = self:GetRaidLeader(true)
     end
+    local offline = not target and suppressWatchdog ~= true and OfflineDiscoveryLeader(self)
+    target = target or offline
     if not target then
         local legacyMode = type(self.IsLegacyRaidModeActive) == "function" and self:IsLegacyRaidModeActive() == true
         if legacyMode and type(self.SendProtocolLegacyDisplayRequest) == "function" then
@@ -1805,15 +1823,19 @@ function AngryEra:SendRequestDisplay(suppressWatchdog)
         and displayRequestWatchdogTimer
         and SamePlayer(displayRequestWatchdog.Target, target)
     then
-        return true, displayRequestWatchdog.MessageId
+        return true, displayRequestWatchdog.MessageId or "scheduled"
     end
     if suppressWatchdog ~= true then
         self:CancelDisplayRequestWatchdog()
     end
 
-    local sent, result = self:SendProtocolDisplayRequest(target)
-    if not sent or suppressWatchdog == true then
-        return sent, result
+    local result
+    if not offline then
+        local sent
+        sent, result = self:SendProtocolDisplayRequest(target)
+        if not sent or suppressWatchdog == true then
+            return sent, result
+        end
     end
 
     displayRequestWatchdog = {
@@ -1822,7 +1844,10 @@ function AngryEra:SendRequestDisplay(suppressWatchdog)
         MessageId = result,
         Target = target,
     }
-    ScheduleDisplayRequestWatchdog(self, displayRequestWatchdog)
+    local scheduled, status = ScheduleDisplayRequestWatchdog(self, displayRequestWatchdog)
+    if offline then
+        return scheduled, status
+    end
     return true, result
 end
 

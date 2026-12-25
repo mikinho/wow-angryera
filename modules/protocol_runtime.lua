@@ -2517,8 +2517,9 @@ end
 -- Receiver mode `legacy` forces it; `standard` enters it only after bounded
 -- leader discovery reports missing. Strict and ignore modes never enter it.
 -- Delegated-control state remains a fail-closed authority barrier.
+-- @tparam string receiveMode Receiver policy before or after a settings change.
 -- @treturn boolean enabled
-function AngryEra:IsProtocolLegacyAuthorityEnabled()
+function legacy:EnabledForMode(receiveMode)
     if
         not legacy:IsRaidGroup()
         or delegation.Control ~= nil
@@ -2527,11 +2528,14 @@ function AngryEra:IsProtocolLegacyAuthorityEnabled()
     then
         return false
     end
+    return receiveMode == "legacy" or receiveMode == "standard" and self.LeaderAddonStatus.Status == "missing"
+end
+
+--- Returns whether the active receiver policy permits Legacy authority.
+-- @treturn boolean enabled
+function AngryEra:IsProtocolLegacyAuthorityEnabled()
     local receiveMode = type(self.GetConfig) == "function" and self:GetConfig("receiveMode") or "standard"
-    if receiveMode == "legacy" then
-        return true
-    end
-    return receiveMode == "standard" and legacy.LeaderAddonStatus.Status == "missing"
+    return legacy:EnabledForMode(receiveMode)
 end
 
 --- Returns whether the local roster role may initiate a legacy display takeover.
@@ -2714,7 +2718,7 @@ function AngryEra:ProtocolReceiveModeChanged(previousMode, receiveMode)
         return self:SendProtocolLegacyDisplayRequest()
     end
     if
-        previousMode == "legacy"
+        (previousMode == "legacy" or legacy:EnabledForMode(previousMode))
         and not enabled
         and receiveMode ~= "ignoreShared"
         and type(self.SendRequestDisplay) == "function"
@@ -5931,6 +5935,7 @@ function AngryEra:SendProtocolDisplay(payload, options)
     local wirePayload = CopyMap(payload)
     wirePayload.ActivePageChanges = ActivePageChangeHandlersLive() and true or nil
     wirePayload.LegacyAuthority = legacyPublication and true or nil
+    local publicationBoundary = transportOrdinal
     local sent, messageId, sentAt = self:SendProtocolMessage("DISPLAY", wirePayload, safeOptions)
     if not sent then
         return false, messageId
@@ -5943,6 +5948,7 @@ function AngryEra:SendProtocolDisplay(payload, options)
             if not committed then
                 return false, commitError
             end
+            legacy:PruneRotationInteractions(legacy.PendingDisplayRequests, publicationBoundary)
         else
             legacy:RecordDisplayProvenance(self, auth, false)
         end
@@ -7265,6 +7271,11 @@ function AngryEra:ReceiveProtocolMessage(prefix, data, channel, sender)
             legacy:CommitDisplayAuthority(self, auth, envelope.Payload, true, legacyRotationBoundary)
         if not committed then
             return false, commitError
+        end
+        -- A recovery whisper carries its own send time, not the age of the
+        -- page it describes. Only group selections supersede discovery.
+        if IsCurrentGroupChannel(channel) then
+            legacy:PruneRotationInteractions(legacy.PendingDisplayRequests, legacyRotationBoundary)
         end
     elseif accepted and envelope.Type == "DISPLAY" then
         legacy:RecordDisplayProvenance(self, auth, envelope.Payload.LegacyAuthority == true)

@@ -949,6 +949,51 @@ do
     members[1].Name = "Leader-Realm"
 end
 
+do
+    local mode = "standard"
+    local getConfig = AngryEra.GetConfig
+    AngryEra.GetConfig = function(_, key)
+        assert(key == "receiveMode")
+        return mode
+    end
+    members[1].Online = false
+    local beforeTimers, beforeCalls = #timers, #calls
+    assert(not AngryEra:SendRequestDisplay(true))
+    mode = "leaderOnly"
+    assert(not AngryEra:SendRequestDisplay())
+    mode = "standard"
+    raid = false
+    assert(not AngryEra:SendRequestDisplay())
+    raid = true
+    assert(#timers == beforeTimers, "only Automatic raid discovery should wait for an offline leader")
+    assert(AngryEra:SendRequestDisplay(), "offline raid leader should start bounded discovery")
+    assert(AngryEra:SendRequestDisplay())
+    assert(#timers == beforeTimers + 1 and #calls == beforeCalls, "coalesce offline discovery without whispering")
+    local first = timers[#timers]
+    assert(first.Delay == 3)
+    members[1].Online = true
+    assert(AngryEra:RetryDisplayRequest(first.Argument))
+    assert(calls[#calls].Target == members[1].Name and timers[#timers].Delay == 5)
+    assert(AngryEra:ResolveDisplayDiscovery())
+
+    members[1].Online = false
+    assert(AngryEra:SendRequestDisplay())
+    local beforeOffline = #calls
+    members[1].Name = "Replacement-Realm"
+    AngryEra:RetryDisplayRequest(timers[#timers].Argument)
+    for _, delay in ipairs({ 3, 5, 13 }) do
+        assert(timers[#timers].Delay == delay, "offline replacement must get its own retry budget")
+        AngryEra:RetryDisplayRequest(timers[#timers].Argument)
+    end
+    assert(markedMissingLeaders[#markedMissingLeaders] == "Replacement-Realm")
+    assert(#calls == beforeOffline + 1 and calls[#calls].Type == "LEGACY_DISPLAY_REQUEST")
+    members[1].Name = "Leader-Realm"
+    members[1].Online = true
+    legacyModeActive = false
+    legacyTakeoverEligible = false
+    AngryEra.GetConfig = getConfig
+end
+
 sent, result = AngryEra:SendRequestDisplay()
 assert(sent and result == "request-message", "bounded retry coverage should start a new display request")
 local boundedFirstRetry = timers[#timers]
