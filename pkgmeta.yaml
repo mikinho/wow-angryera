@@ -14,9 +14,6 @@ externals:
   libs/LibMustache:
     url: https://github.com/mikinho/wow-libmustache
     tag: v1.0.0
-  libs/LibDropDownMenu:
-    url: https://github.com/HizurosWoWAddOns/LibDropDownMenu
-    tag: r65
   libs/LibDeflate:
     url: https://github.com/SafeteeWoW/LibDeflate
     tag: 1.0.2-release
@@ -43,13 +40,14 @@ ignore:
   - libs/LibCompress/ReadMe.md
   - libs/LibCompress/LibCompressTest
   - libs/LibCompress/Tools
-  - libs/LibDeflate/*.rockspec
+  - libs/LibDeflate/libdeflate-1.0.2-1.rockspec
   - libs/LibDeflate/dev_docs
   - libs/LibDeflate/docs
   - libs/LibDeflate/examples
   - libs/LibDeflate/tests
   - libs/LibDeflate/tools
-  - libs/LibDeflate/*.md
+  - libs/LibDeflate/README.md
+  - libs/LibDeflate/changelog.md
   - docs
   - tests
   - tools

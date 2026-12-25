@@ -68,6 +68,7 @@ test-luajit:
 	@$(MAKE) --no-print-directory test LUA_RUN=$(LUAJIT_RUN)
 
 test-packaging:
+	@$(LUA_RUN) tests/embedded_widgets.lua
 	@$(LUA_RUN) tests/packaging.lua
 
 test-bounded-deflate:
