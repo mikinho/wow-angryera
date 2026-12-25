@@ -27,6 +27,8 @@ end
 for _, toc in ipairs({ "AngryEra.toc", "AngryEra_TBC.toc" }) do
     local manifest = read(toc):gsub("\\", "/")
     assert(manifest:find("embeds.xml", 1, true))
+    assert(manifest:find("vendor/LibDropDownMenu/LibDropDownMenu.xml", 1, true))
+    assert(not manifest:find("libs/LibDropDownMenu/", 1, true))
     for path in manifest:gmatch("\n(libs/%S+)") do
         check(path)
     end
@@ -52,4 +54,19 @@ for script in read(widgets .. "widget.xml"):gmatch("file=\"([^\"]+)\"") do
     read(widgets .. script)
 end
 
+assert(embeds:find("vendor/AngryEraSlider/AngryEraSlider.lua", 1, true))
+local init = read("modules/init.lua")
+for _, setting in ipairs({ "scale", "fontheight", "linespacing" }) do
+    assert(init:match(setting .. "%s*=%s*{%s*type%s*=%s*\"range\",%s*dialogControl%s*=%s*\"AngryEraSlider\""), setting)
+end
+
+-- CurseForge kept these files when only wildcard excludes were present.
+local ignored = {}
+for entry in meta:gmatch("\n  %- ([^\r\n]+)") do
+    ignored[entry] = true
+end
+for _, name in ipairs({ "README.md", "changelog.md", "libdeflate-1.0.2-1.rockspec" }) do
+    assert(ignored["libs/LibDeflate/" .. name], "missing exact exclusion for " .. name)
+end
+assert(not ignored["libs/LibDeflate/LibDeflate.lua"] and not ignored["libs/LibDeflate/LICENSE.txt"])
 print("Packaging tests passed.")

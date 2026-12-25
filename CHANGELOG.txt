@@ -1,3 +1,9 @@
+## v3.4.0-beta4
+
+* Fixed an early refresh that could erase a typed scale, font size or line spacing value when opening settings.
+* LibDropDownMenu now registers its actual r65 version and respects an equal or newer loaded copy.
+* Removed three unused LibDeflate documentation and packaging files from the addon.
+
 ## v3.4.0-beta3
 
 * Packaging: The addon now uses pinned GitHub libraries and includes the same media widgets, shared media and window handling as v3.3.0. LibCompress now uses r88. Test Legacy sharing with this beta on every participating client.

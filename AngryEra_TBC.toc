@@ -11,7 +11,7 @@
 
 embeds.xml
 
-libs\LibDropDownMenu\LibDropDownMenu.xml
+vendor\LibDropDownMenu\LibDropDownMenu.xml
 libs\LibMustache\LibMustache.xml
 
 modules\core\core.xml

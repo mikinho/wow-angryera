@@ -550,6 +550,7 @@ function AngryEra:OnInitialize()
                     },
                     scale = {
                         type = "range",
+                        dialogControl = "AngryEraSlider",
                         order = 4,
                         name = "Scale",
                         desc = "Sets the scale of the edit window",
@@ -634,6 +635,7 @@ function AngryEra:OnInitialize()
                     },
                     fontheight = {
                         type = "range",
+                        dialogControl = "AngryEraSlider",
                         order = 2,
                         name = "Size",
                         desc = function()
@@ -700,6 +702,7 @@ function AngryEra:OnInitialize()
                     },
                     linespacing = {
                         type = "range",
+                        dialogControl = "AngryEraSlider",
                         order = 6,
                         name = "Line Spacing",
                         desc = function()
