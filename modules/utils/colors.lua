@@ -4,6 +4,9 @@
 -- Color constants and conversion helpers.
 -- -------------------------------------------------------------------------------
 
+--- Shared color handling for display, chat and export.
+-- @module modules.utils.colors
+
 local _, app = ...
 local AngryEra = app.AngryEra
 
