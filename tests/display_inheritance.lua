@@ -24,12 +24,6 @@ local app = {
                     end
                 end,
             },
-            colors = {
-                ColorTable = {},
-                HexToRGB = function()
-                    return 1, 1, 1, 1
-                end,
-            },
             tags = {
                 ProcessTag = function(value, page)
                     if value:lower() == "{page}" then
@@ -61,6 +55,7 @@ assert(loadfile("modules/utils/json.lua"))("AngryEra", app)
 assert(loadfile("modules/utils/variables.lua"))("AngryEra", app)
 assert(loadfile("modules/utils/roster.lua"))("AngryEra", app)
 assert(loadfile("modules/layout.lua"))("AngryEra", app)
+assert(loadfile("modules/utils/colors.lua"))("AngryEra", app)
 assert(loadfile("modules/ui/display.lua"))("AngryEra", app)
 
 local AngryEra = app.AngryEra
@@ -152,6 +147,18 @@ assert(
     renderedLayoutCount == layoutExpansionLimit,
     "layout expansion should stop at its explicit per-render placeholder budget"
 )
+
+do
+    local mixed = "{layout Main}" .. string.rep("{layoutNote {layout}}", layoutExpansionLimit + 1)
+    local text, _, err, _, _, _, truncated = AngryEra:RenderPageContent({
+        Contents = mixed,
+        Vars = "$LAYOUT=Main/1: Zed, *MAGE",
+    }, {})
+    local _, count = text:gsub("Main: Zed", "")
+    assert(count == layoutExpansionLimit, "nested layout tokens must share the named and bare expansion budget")
+    assert(truncated and err == "rendered-output-too-large", "nested overflow must surface truncation")
+    assert(text:find("{layoutNote Main: Zed}", 1, true), "preserve unrelated surrounding text")
+end
 layoutRoster = {}
 
 local chain = assert(variableHelpers.CollectCategoryChain(AngryAssign_Categories, 3))

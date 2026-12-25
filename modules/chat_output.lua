@@ -13,7 +13,6 @@ local helpers = AngryEra.utils.helpers
 local ChatOutputClassMap = tags.ChatOutputClassMap
 local UtilityChatData = tags.UtilityChatData
 local UtilityChatMap = tags.UtilityChatMap
-local ColorTable = colors.ColorTable
 
 local core = AngryEra.core
 local isClassic = core.isClassic
@@ -54,19 +53,6 @@ local DisplayOutputLimits = AngryEra.utils.display and AngryEra.utils.display.Li
 local MAX_OUTPUT_RENDERED_BYTES = DisplayOutputLimits.RenderedBytes or 64 * 1024
 local MAX_OUTPUT_RENDERED_LINES = DisplayOutputLimits.RenderedLines or 512
 local OUTPUT_TRUNCATION_MARKER = "[AngryEra: output truncated]"
-
-local NamedColorEscapeMaximumBytes = 0
-for colorEscape in pairs(ColorTable) do
-    NamedColorEscapeMaximumBytes = math.max(NamedColorEscapeMaximumBytes, #colorEscape)
-end
-
-local function IsAsciiHexByte(byte)
-    return byte ~= nil and (byte >= 48 and byte <= 57 or byte >= 65 and byte <= 70 or byte >= 97 and byte <= 102)
-end
-
-local function IsAsciiWordByte(byte)
-    return byte ~= nil and (byte >= 48 and byte <= 57 or byte >= 65 and byte <= 90 or byte >= 97 and byte <= 122)
-end
 
 local function IsUtf8ContinuationByte(byte)
     return byte ~= nil and byte >= 128 and byte < 192
@@ -170,21 +156,6 @@ local function ValidUtf8SequenceBytes(text, index)
     return nil
 end
 
-local function NamedColorEscapeBytes(text, index)
-    local maximumLast = math.min(#text, index + NamedColorEscapeMaximumBytes - 1)
-    local candidateLast = index + 1
-    while candidateLast < maximumLast and IsAsciiWordByte(text:byte(candidateLast + 1)) do
-        candidateLast = candidateLast + 1
-    end
-    local candidate = text:sub(index, candidateLast):lower()
-    for length = #candidate, 3, -1 do
-        if ColorTable[candidate:sub(1, length)] then
-            return length
-        end
-    end
-    return nil
-end
-
 --- Sanitizes untrusted text in one forward pass before chat tag resolution.
 -- Complete pasted hyperlinks retain only their visible label; textures and
 -- atlases are dropped. CRLF and CR normalize to LF, unsafe controls and invalid
@@ -228,19 +199,7 @@ local function SanitizeUntrustedChatText(text, preserveHyperlinkLabels)
                 local closeEscape = text:find(terminator, cursor + 2, true)
                 cursor = closeEscape and closeEscape + 2 or textBytes + 1
             elseif escapeType == "c" then
-                local colorBytes
-                local exactHexColor = true
-                for offset = 2, 9 do
-                    if not IsAsciiHexByte(text:byte(cursor + offset)) then
-                        exactHexColor = false
-                        break
-                    end
-                end
-                if exactHexColor then
-                    colorBytes = 10
-                else
-                    colorBytes = NamedColorEscapeBytes(text, cursor)
-                end
+                local colorBytes = colors.MatchEscape(text, cursor)
                 cursor = cursor + (colorBytes or 1)
             elseif escapeType == "r" then
                 cursor = cursor + 2
@@ -344,20 +303,11 @@ end
 local function StripChatOutputColors(text)
     return (
         text:gsub("(|c%w+)", function(c)
-            local lowerC = c:lower()
-            if ColorTable[lowerC] then
-                return ""
+            local length = colors.MatchEscape(c, 1)
+            if length then
+                return c:sub(length + 1)
             end
-            for i = #c - 1, 3, -1 do
-                local sub = lowerC:sub(1, i)
-                if ColorTable[sub] then
-                    return c:sub(i + 1)
-                end
-            end
-            if lowerC:match("^|c%x%x%x%x%x%x%x%x") then
-                return c:sub(11)
-            end
-            if lowerC:match("^|c%x+$") then
+            if c:match("^|c%x+$") then
                 return ""
             end
             return c

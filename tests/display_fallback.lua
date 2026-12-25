@@ -60,12 +60,6 @@ local app = {
                 end,
                 IterateGroupMembers = function() end,
             },
-            colors = {
-                ColorTable = {},
-                HexToRGB = function()
-                    return 1, 1, 1, 1
-                end,
-            },
             tags = {
                 ProcessTag = function(value, page)
                     if value:lower() == "{page}" then
@@ -129,6 +123,7 @@ assert(loadfile("modules/sync/schema.lua"))("AngryEra", app)
 assert(loadfile("modules/sync/revisions.lua"))("AngryEra", app)
 assert(loadfile("modules/sync/active_page.lua"))("AngryEra", app)
 assert(loadfile("modules/sync/page_runtime.lua"))("AngryEra", app)
+assert(loadfile("modules/utils/colors.lua"))("AngryEra", app)
 assert(loadfile("modules/ui/display.lua"))("AngryEra", app)
 assert(loadfile("modules/chat_output.lua"))("AngryEra", app)
 assert(loadfile("modules/api.lua"))("AngryEra", app)
@@ -331,6 +326,36 @@ assert(
 )
 
 local originalContents = AngryAssign_Pages[2].Contents
+do
+    -- Count table misses instead of timing the formatter across Lua runtimes.
+    local palette = AngryEra.utils.colors.ColorTable
+    local longest = 0
+    for key in pairs(palette) do
+        longest = math.max(longest, #key)
+    end
+    local misses = 0
+    setmetatable(palette, {
+        __index = function(_, key)
+            assert(#key <= longest, "color lookup must not include an entire attached word")
+            misses = misses + 1
+        end,
+    })
+    local suffix = string.rep("R", 16000)
+    for _, prefix in ipairs({ "|cFF00ff00", "|cMaGe", "|cunknown" }) do
+        local code = prefix == "|cMaGe" and palette["|cmage"] or prefix
+        local plain = prefix == "|cunknown" and prefix .. suffix or suffix
+        AngryAssign_Pages[2].Contents = prefix .. suffix
+        misses = 0
+        AngryEra:UpdateDisplayed()
+        assert(RenderedBody() == code .. suffix, "display must preserve glued text and unknown escapes")
+        assert(misses <= longest, "display color matching must use bounded lookups")
+        misses = 0
+        assert(AngryEra:ProcessPageForOutput(AngryAssign_Pages[2]) == plain, "export must strip only known colors")
+        assert(misses <= longest, "export color matching must use bounded lookups")
+    end
+    setmetatable(palette, nil)
+    AngryAssign_Pages[2].Contents = originalContents
+end
 local newlineResultLimitCount = 9000
 AngryAssign_Pages[2].Contents = string.rep("\n", newlineResultLimitCount) .. "result-limit sentinel"
 AngryEra:UpdateDisplayed()

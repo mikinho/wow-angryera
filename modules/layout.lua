@@ -645,28 +645,38 @@ function layout.UpsertSource(vars, source, preserveEmpty)
     return table.concat(out, "\n")
 end
 
---- Expands `{layout}` and `{layout GroupName}` placeholders in text.
--- Resolves the layout once and substitutes every placeholder from that result.
+--- Expands bare and named layout placeholders in source order.
+-- A single pass counts actual substitutions, including those inside unrelated
+-- braces. Rendered group labels and member names are never parsed as tags.
 -- @tparam string text Note text containing placeholders.
 -- @tparam string source Compact `$LAYOUT` syntax.
 -- @tparam[opt] table providers Roster accessors + Colorize.
+-- @tparam[opt] number limit Maximum substitutions. Omit to expand all.
 -- @treturn string text
--- @treturn boolean expanded Whether any placeholder was replaced.
-function layout.Expand(text, source, providers)
+-- @treturn boolean expanded Whether any placeholder was rendered.
+-- @treturn boolean truncated Whether the limit suppressed any placeholders.
+function layout.Expand(text, source, providers, limit)
     if type(text) ~= "string" or not text:find("{layout", 1, true) then
-        return text, false
+        return text, false, false
     end
-    local resolved = layout.Resolve(layout.Parse(source), providers)
-    local expanded = false
-    text = text:gsub("{layout%s+([^}]+)}", function(name)
-        expanded = true
-        return layout.RenderText(layout.SelectGroups(resolved, name), providers)
+    local resolved
+    local count = 0
+    local truncated = false
+    text = text:gsub("{layout([^{}]*)}", function(suffix)
+        local name = suffix:match("^%s+(.+)$")
+        if suffix ~= "" and not name then
+            return nil
+        end
+        if limit and count >= limit then
+            truncated = true
+            return ""
+        end
+        count = count + 1
+        resolved = resolved or layout.Resolve(layout.Parse(source), providers)
+        local groups = name and layout.SelectGroups(resolved, name) or resolved
+        return layout.RenderText(groups, providers)
     end)
-    text = text:gsub("{layout}", function()
-        expanded = true
-        return layout.RenderText(resolved, providers)
-    end)
-    return text, expanded
+    return text, count > 0, truncated
 end
 
 -- -------------------------------------------------------------------------------

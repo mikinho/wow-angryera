@@ -44,6 +44,33 @@ colors.ColorTable = {
     ["|cyellow"] = "|cfffaf318",
 }
 
+local maximumEscapeBytes = 10 -- |c followed by eight hexadecimal digits
+for name in pairs(colors.ColorTable) do
+    maximumEscapeBytes = math.max(maximumEscapeBytes, #name)
+end
+
+--- Matches an eight-digit color or the longest registered name at a pipe.
+-- Only inspect a bounded prefix even when a full word follows the escape.
+-- @tparam string text Text containing the candidate escape.
+-- @tparam number index One-based byte position of the pipe.
+-- @treturn number|nil length Matched byte count, excluding any attached text.
+-- @treturn string|nil code Display color, retaining the case of explicit hex.
+function colors.MatchEscape(text, index)
+    local prefix = text:sub(index, index + maximumEscapeBytes - 1)
+    local hex = prefix:match("^|c%x%x%x%x%x%x%x%x")
+    if hex then
+        return #hex, hex
+    end
+    prefix = prefix:lower()
+    for length = #prefix, 3, -1 do
+        local code = colors.ColorTable[prefix:sub(1, length)]
+        if code then
+            return length, code
+        end
+    end
+    return nil, nil
+end
+
 function colors.RGBToHex(r, g, b, a)
     r = math.ceil(255 * ClampColorChannel(r, 1))
     g = math.ceil(255 * ClampColorChannel(g, 1))

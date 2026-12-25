@@ -5,7 +5,6 @@ local AngryEra = {
         isClassicWrath = false,
     },
     utils = {
-        colors = { ColorTable = {} },
         helpers = {},
         tags = {
             ChatOutputClassMap = {},
@@ -46,6 +45,7 @@ function AngryEra:RenderPageContent(page, _, options)
 end
 
 local app = { AngryEra = AngryEra }
+assert(loadfile("modules/utils/colors.lua"))("AngryEra", app)
 assert(loadfile("modules/chat_output.lua"))("AngryEra", app)
 
 local markerSource = "{STAR} {rt1} {Circle} {DIAMOND} {Triangle} {MOON} {Square} {X} {cross} {SKULL}"

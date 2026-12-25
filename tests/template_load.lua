@@ -52,12 +52,6 @@ local app = {
                 end,
                 IterateGroupMembers = function() end,
             },
-            colors = {
-                ColorTable = {},
-                HexToRGB = function()
-                    return 1, 1, 1, 1
-                end,
-            },
             tags = {
                 ProcessTag = function(value, page)
                     if value:lower() == "{page}" then
@@ -98,6 +92,7 @@ assert(loadfile("modules/sync/schema.lua"))("AngryEra", app)
 assert(loadfile("modules/sync/revisions.lua"))("AngryEra", app)
 assert(loadfile("modules/sync/active_page.lua"))("AngryEra", app)
 assert(loadfile("modules/sync/page_runtime.lua"))("AngryEra", app)
+assert(loadfile("modules/utils/colors.lua"))("AngryEra", app)
 assert(loadfile("modules/ui/display.lua"))("AngryEra", app)
 
 local AngryEra = app.AngryEra

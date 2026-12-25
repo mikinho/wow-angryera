@@ -15,7 +15,6 @@ local layoutHelpers = AngryEra.utils.layout
 
 local EnsureUnitShortName = helpers.EnsureUnitShortName
 local IterateGroupMembers = helpers.IterateGroupMembers
-local ColorTable = colors.ColorTable
 local HexToRGB = colors.HexToRGB
 local ProcessTag = tags.ProcessTag
 
@@ -166,44 +165,6 @@ local function LimitRenderedText(text, byteLimit, lineLimit)
     local write, result = CreateRenderedTextSink(byteLimit, lineLimit)
     write(text)
     return result()
-end
-
-local function LimitLayoutPlaceholders(text)
-    local parts = {}
-    local cursor = 1
-    local expansionCount = 0
-    local hasLayoutPlaceholder = false
-    local truncated = false
-
-    while true do
-        local first = text:find("{layout", cursor, true)
-        if not first then
-            parts[#parts + 1] = text:sub(cursor)
-            break
-        end
-        local last = text:find("}", first + 7, true)
-        if not last then
-            parts[#parts + 1] = text:sub(cursor)
-            break
-        end
-
-        parts[#parts + 1] = text:sub(cursor, first - 1)
-        local token = text:sub(first, last)
-        if token == "{layout}" or token:match("^{layout%s+[^}]+}$") then
-            hasLayoutPlaceholder = true
-            expansionCount = expansionCount + 1
-            if expansionCount <= DISPLAY_LAYOUT_EXPANSION_LIMIT then
-                parts[#parts + 1] = token
-            else
-                truncated = true
-            end
-        else
-            parts[#parts + 1] = token
-        end
-        cursor = last + 1
-    end
-
-    return table.concat(parts), truncated, hasLayoutPlaceholder
 end
 
 local function RenderMustacheBounded(text, ctx, byteLimit, lineLimit)
@@ -1323,16 +1284,16 @@ function AngryEra:RenderPageContent(page, ctx, options)
     local hadLayout = false
     if layoutHelpers and type(layoutHelpers.SourceFromVars) == "function" then
         local layoutSource = layoutHelpers.SourceFromVars(mergedVars)
-        if layoutSource then
-            local layoutPlaceholderTruncated
-            local hasLayoutPlaceholder
-            text, layoutPlaceholderTruncated, hasLayoutPlaceholder = LimitLayoutPlaceholders(text)
-            renderTruncated = renderTruncated or layoutPlaceholderTruncated
-            if hasLayoutPlaceholder then
-                text, hadLayout = layoutHelpers.Expand(text, layoutSource, BuildLayoutProviders(mergedVars))
-                text, sourceTruncated = LimitRenderedText(text, renderedByteLimit, renderedLineLimit)
-                renderTruncated = renderTruncated or sourceTruncated
-            end
+        if layoutSource and text:find("{layout", 1, true) then
+            local layoutTruncated
+            text, hadLayout, layoutTruncated = layoutHelpers.Expand(
+                text,
+                layoutSource,
+                BuildLayoutProviders(mergedVars),
+                DISPLAY_LAYOUT_EXPANSION_LIMIT
+            )
+            text, sourceTruncated = LimitRenderedText(text, renderedByteLimit, renderedLineLimit)
+            renderTruncated = renderTruncated or layoutTruncated or sourceTruncated
         end
     end
 
@@ -1570,30 +1531,12 @@ function AngryEra:UpdateDisplayed()
     -- Markdown Support
     text = self:ProcessMarkdown(text)
 
-    -- Process Colors (Peel-Back Optimization)
-    text = text:gsub("(|c%w+)", function(c)
-        local lowerC = c:lower()
-
-        -- Check for exact match first (Fastest)
-        if ColorTable[lowerC] then
-            return ColorTable[lowerC]
+    text = text:gsub("(|c%w+)", function(token)
+        local length, code = colors.MatchEscape(token, 1)
+        if length then
+            return code .. token:sub(length + 1)
         end
-
-        -- Check for partial matches (e.g. |cmageGrp -> |cmage + Grp)
-        -- We loop backwards from the end of the string to find the longest valid color key
-        for i = #c - 1, 3, -1 do
-            local sub = lowerC:sub(1, i)
-            if ColorTable[sub] then
-                -- Found a valid color (e.g. |cmage)
-                local validColor = ColorTable[sub]
-                -- Append the rest of the text (e.g. Grp)
-                local remainder = c:sub(i + 1)
-                return validColor .. remainder
-            end
-        end
-
-        -- No match found (likely a standard hex code like |cff000000), return as-is
-        return c
+        return token
     end)
 
     -- Process Tags (Single Pass)

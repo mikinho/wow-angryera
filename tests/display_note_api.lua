@@ -7,12 +7,6 @@ local app = {
                 end,
                 IterateGroupMembers = function() end,
             },
-            colors = {
-                ColorTable = {},
-                HexToRGB = function()
-                    return 1, 1, 1, 1
-                end,
-            },
             tags = {
                 ProcessTag = function(value)
                     return value
@@ -35,6 +29,7 @@ assert(loadfile("modules/identity.lua"))("AngryEra", app)
 assert(loadfile("modules/utils/json.lua"))("AngryEra", app)
 assert(loadfile("modules/utils/variables.lua"))("AngryEra", app)
 assert(loadfile("modules/api.lua"))("AngryEra", app)
+assert(loadfile("modules/utils/colors.lua"))("AngryEra", app)
 assert(loadfile("modules/ui/display.lua"))("AngryEra", app)
 
 local AngryEra = app.AngryEra
