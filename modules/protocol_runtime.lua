@@ -1779,7 +1779,7 @@ end
 
 local function ObserveDisplayAuthoritySignal(authority)
     local playerKey = NormalizePlayerKey(authority and authority.Sender)
-    local sentAt = authority and authority.SentAt
+    local sentAt = authority and (authority.PublishedAt or authority.SentAt)
     if not playerKey or type(sentAt) ~= "number" then
         return false
     end
@@ -1815,7 +1815,7 @@ end
 
 local function IsStaleDisplayAuthoritySignal(authority)
     local playerKey = NormalizePlayerKey(authority and authority.Sender)
-    local sentAt = authority and authority.SentAt
+    local sentAt = authority and (authority.PublishedAt or authority.SentAt)
     local observed = playerKey and displayAuthoritySignals[playerKey] or nil
     return observed ~= nil
         and type(sentAt) == "number"
@@ -2185,7 +2185,7 @@ function legacy:DisplayOrder(auth)
         return nil
     end
     return {
-        SentAt = auth.SentAt,
+        SentAt = auth.PublishedAt or auth.SentAt,
         PlayerKey = playerKey,
         SenderInstallationId = auth.SenderInstallationId,
         SenderSessionId = auth.SenderSessionId,
@@ -2311,7 +2311,7 @@ function legacy:CommitDisplayAuthority(addon, auth, payload, expectBootstrap, bo
             and ReferenceFromPayload("DISPLAY", payload)
         or nil
     self.DisplayOrderWatermark = order
-    self:SeedProtocolTimestamp(auth.SentAt)
+    self:SeedProtocolTimestamp(order.SentAt)
     self:RecordDisplayProvenance(addon, auth, true)
     localLeadershipTenureActive = IsLocalDisplayAuthority(addon)
     return true, changed and "rotated" or "advanced"
@@ -2696,6 +2696,13 @@ function AngryEra:ProtocolReceiveModeChanged(previousMode, receiveMode)
     receiveMode = receiveMode or (type(self.GetConfig) == "function" and self:GetConfig("receiveMode"))
     local enabled = self:IsProtocolLegacyAuthorityEnabled()
     local legacyBound = boundDisplayAuthority and boundDisplayAuthority.LegacyAuthority == true
+    if
+        previousMode == "leaderOnly"
+        and receiveMode ~= previousMode
+        and type(self.ResumePendingLeaderDiscovery) == "function"
+    then
+        self:ResumePendingLeaderDiscovery()
+    end
     local enteringForcedLegacy = receiveMode == "legacy" and previousMode ~= "legacy"
     if enteringForcedLegacy then
         if type(self.CancelDisplayRequestWatchdog) == "function" then
@@ -2723,7 +2730,7 @@ function AngryEra:ProtocolReceiveModeChanged(previousMode, receiveMode)
         and receiveMode ~= "ignoreShared"
         and type(self.SendRequestDisplay) == "function"
     then
-        return self:SendRequestDisplay()
+        return self:SendRequestDisplay(false, true)
     end
     return true
 end
@@ -5626,7 +5633,7 @@ function AngryEra:SendProtocolLegacyDisplayRequest()
         return true, pendingMessageId
     end
 
-    local sent, messageId = self:SendProtocolMessage("LEGACY_DISPLAY_REQUEST", {}, {
+    local sent, messageId, requestedAt = self:SendProtocolMessage("LEGACY_DISPLAY_REQUEST", {}, {
         Priority = "ALERT",
     })
     if not sent then
@@ -5634,6 +5641,7 @@ function AngryEra:SendProtocolLegacyDisplayRequest()
     end
     local remembered, rememberError = RememberInteraction(legacy.PendingDisplayRequests, messageId, {
         OwnerKey = "*",
+        RequestedAt = requestedAt,
         ResponderCount = 0,
         Responders = {},
     }, now)
@@ -5935,6 +5943,12 @@ function AngryEra:SendProtocolDisplay(payload, options)
     local wirePayload = CopyMap(payload)
     wirePayload.ActivePageChanges = ActivePageChangeHandlersLive() and true or nil
     wirePayload.LegacyAuthority = legacyPublication and true or nil
+    if legacyPublication and safeOptions.Channel == "WHISPER" then
+        if not localLegacyPublisher or not legacy.DisplayOrderWatermark then
+            return false, "not-display-authority"
+        end
+        wirePayload.PublishedAt = legacy.DisplayOrderWatermark.SentAt
+    end
     local publicationBoundary = transportOrdinal
     local sent, messageId, sentAt = self:SendProtocolMessage("DISPLAY", wirePayload, safeOptions)
     if not sent then
@@ -7073,6 +7087,14 @@ function AngryEra:ReceiveProtocolMessage(prefix, data, channel, sender)
     end
     if envelope.Type == "CHANGE_PROPOSE" and not ValidateChangeProposalTimestamp(envelope.SentAt) then
         return false, "stale-change-proposal"
+    end
+
+    -- Transport time stays fresh for replay checks even on an old page.
+    -- Earlier development builds omitted publication time. Their discovery
+    -- replies cannot outrank a group publication newer than the request.
+    if envelope.Type == "DISPLAY" and envelope.Payload.LegacyAuthority and channel == "WHISPER" then
+        auth.PublishedAt = envelope.Payload.PublishedAt
+            or math.min(auth.SentAt, correlationRecord.RequestedAt or auth.SentAt)
     end
 
     local leaderAddonCandidate = role == "leader" and legacy:LeaderAddonCandidate(self, auth) or nil

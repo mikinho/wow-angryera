@@ -35,8 +35,8 @@ protocol.WIRE_LIMITS = {
 protocol.COMPACT_DISPLAY_FORMAT = 2
 protocol.COMPACT_DISPLAY_LIMITS = {
     EncodedBytes = 254,
-    PackedBytes = 242,
-    RawBytes = 211,
+    PackedBytes = 250,
+    RawBytes = 218,
 }
 
 -- Compact PAGE_UPSERT keeps the binary payload below the generic serializer
@@ -127,11 +127,13 @@ local COMPACT_DISPLAY_FLAG_REPLY_TO = 2
 local COMPACT_DISPLAY_FLAG_PAGE_FOLLOWS = 4
 local COMPACT_DISPLAY_FLAG_ACTIVE_PAGE_CHANGES = 8
 local COMPACT_DISPLAY_FLAG_LEGACY_AUTHORITY = 16
+local COMPACT_DISPLAY_FLAG_PUBLICATION = 32
 local COMPACT_DISPLAY_KNOWN_FLAGS = COMPACT_DISPLAY_FLAG_DISPLAYED
     + COMPACT_DISPLAY_FLAG_REPLY_TO
     + COMPACT_DISPLAY_FLAG_PAGE_FOLLOWS
     + COMPACT_DISPLAY_FLAG_ACTIVE_PAGE_CHANGES
     + COMPACT_DISPLAY_FLAG_LEGACY_AUTHORITY
+    + COMPACT_DISPLAY_FLAG_PUBLICATION
 local COMPACT_PAGE_FLAG_REPLY_TO = 1
 local COMPACT_PAGE_FLAG_ANCESTOR_CONTEXT_INCLUDED = 2
 local COMPACT_PAGE_KNOWN_FLAGS = COMPACT_PAGE_FLAG_REPLY_TO + COMPACT_PAGE_FLAG_ANCESTOR_CONTEXT_INCLUDED
@@ -347,6 +349,7 @@ local DISPLAY_FIELDS = {
     PageFollows = true,
     ActivePageChanges = true,
     LegacyAuthority = true,
+    PublishedAt = true,
     SyncId = true,
     Revision = true,
     RevisionId = true,
@@ -569,6 +572,12 @@ local function ValidateDisplayPayload(payload)
     end
     if payload.ActivePageChanges ~= nil and type(payload.ActivePageChanges) ~= "boolean" then
         return false, "invalid-active-page-changes"
+    end
+    if
+        payload.PublishedAt ~= nil
+        and (payload.LegacyAuthority ~= true or not IsInteger(payload.PublishedAt, 0, MAX_SAFE_INTEGER))
+    then
+        return false, "invalid-legacy-publication"
     end
     if payload.LegacyAuthority ~= nil and type(payload.LegacyAuthority) ~= "boolean" then
         return false, "invalid-legacy-authority"
@@ -944,7 +953,13 @@ function protocol.ValidateEnvelope(envelope)
         return false, "invalid-sent-at"
     end
 
-    return protocol.ValidatePayload(envelope.Type, envelope.Payload)
+    local valid, reason = protocol.ValidatePayload(envelope.Type, envelope.Payload)
+    if valid and envelope.Type == "DISPLAY" and envelope.Payload.PublishedAt ~= nil then
+        if not envelope.ReplyTo or envelope.Payload.PublishedAt > envelope.SentAt then
+            return false, "invalid-legacy-publication"
+        end
+    end
+    return valid, reason
 end
 
 --- Builds the next envelope for a session without mutating the session on error.
@@ -1500,6 +1515,9 @@ function protocol.EncodeCompactDisplayEnvelope(envelope, codec)
     if envelope.Payload.ActivePageChanges == true then
         flags = flags + COMPACT_DISPLAY_FLAG_ACTIVE_PAGE_CHANGES
     end
+    if envelope.Payload.PublishedAt ~= nil then
+        flags = flags + COMPACT_DISPLAY_FLAG_PUBLICATION
+    end
     if envelope.Payload.LegacyAuthority == true then
         flags = flags + COMPACT_DISPLAY_FLAG_LEGACY_AUTHORITY
     end
@@ -1517,6 +1535,12 @@ function protocol.EncodeCompactDisplayEnvelope(envelope, codec)
     end
     if envelope.ReplyTo ~= nil and not AppendCompactMessageId(parts, envelope.ReplyTo) then
         return nil, "unsupported-compact-display-reply-to"
+    end
+    if
+        envelope.Payload.PublishedAt ~= nil
+        and not AppendUnsigned(parts, envelope.Payload.PublishedAt, 7, MAX_SAFE_INTEGER)
+    then
+        return nil, "invalid-legacy-publication"
     end
     if envelope.Payload.Displayed and not AppendCompactDisplayReference(parts, envelope.Payload) then
         return nil, "unsupported-compact-display-reference"
@@ -1580,6 +1604,10 @@ function protocol.DecodeCompactDisplayEnvelope(encoded, codec)
     local pageFollows = math.floor(flags / COMPACT_DISPLAY_FLAG_PAGE_FOLLOWS) % 2 == 1
     local activePageChanges = math.floor(flags / COMPACT_DISPLAY_FLAG_ACTIVE_PAGE_CHANGES) % 2 == 1
     local legacyAuthority = math.floor(flags / COMPACT_DISPLAY_FLAG_LEGACY_AUTHORITY) % 2 == 1
+    local hasPublication = math.floor(flags / COMPACT_DISPLAY_FLAG_PUBLICATION) % 2 == 1
+    if hasPublication and (not legacyAuthority or not hasReplyTo) then
+        return nil, "invalid-compact-display-flags"
+    end
     if pageFollows and not displayed then
         return nil, "invalid-compact-display-flags"
     end
@@ -1614,6 +1642,13 @@ function protocol.DecodeCompactDisplayEnvelope(encoded, codec)
         end
     end
 
+    local publishedAt
+    if hasPublication then
+        publishedAt, cursor = ReadUnsigned(raw, cursor, 7, MAX_SAFE_INTEGER)
+        if publishedAt == nil or publishedAt > sentAt then
+            return nil, "invalid-legacy-publication"
+        end
+    end
     local payload
     if displayed then
         payload, cursor = ReadCompactDisplayReference(raw, cursor)
@@ -1633,6 +1668,7 @@ function protocol.DecodeCompactDisplayEnvelope(encoded, codec)
     end
     if legacyAuthority then
         payload.LegacyAuthority = true
+        payload.PublishedAt = publishedAt
     end
     if cursor ~= #raw + 1 then
         return nil, "compact-display-trailing-data"

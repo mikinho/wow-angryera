@@ -381,8 +381,8 @@ AssertEqual(protocol.WIRE_LIMITS.SerializedBytes, 1024 * 1024, "serialized byte 
 AssertEqual(protocol.LIMITS.InstallationIdBytes, 40, "compact installation identity bound")
 AssertEqual(protocol.COMPACT_DISPLAY_FORMAT, 2, "compact display format")
 AssertEqual(protocol.COMPACT_DISPLAY_LIMITS.EncodedBytes, 254, "compact display single-frame bound")
-AssertEqual(protocol.COMPACT_DISPLAY_LIMITS.PackedBytes, 242, "compact display safe-alphabet bound")
-AssertEqual(protocol.COMPACT_DISPLAY_LIMITS.RawBytes, 211, "compact display raw bound")
+AssertEqual(protocol.COMPACT_DISPLAY_LIMITS.PackedBytes, 250, "compact display safe-alphabet bound")
+AssertEqual(protocol.COMPACT_DISPLAY_LIMITS.RawBytes, 218, "compact display raw bound")
 AssertEqual(protocol.COMPACT_PAGE_FORMAT, 2, "compact page format")
 AssertEqual(protocol.COMPACT_PAGE_LIMITS.EncodedBytes, 256 * 1024, "compact page encoded bound")
 AssertEqual(protocol.COMPACT_PAGE_LIMITS.CompressedBytes, 256 * 1024 - 5, "compact page compressed bound")
@@ -2222,6 +2222,8 @@ local maximumCompactSession = assert(protocol.NewSession(maximumInstallationId, 
 maximumCompactSession.Sequence = protocol.LIMITS.Sequence - 1
 local maximumCompactEnvelope = assert(protocol.BuildEnvelope(maximumCompactSession, "DISPLAY", {
     Displayed = true,
+    LegacyAuthority = true,
+    PublishedAt = 9007199254740990,
     PageFollows = true,
     SyncId = maximumInstallationId .. ":page:" .. protocol.LIMITS.ActivePageRevision,
     Revision = protocol.LIMITS.ActivePageRevision,
@@ -2266,13 +2268,25 @@ local faithfulAddonCodec = MakeFaithfulAddonCodec(function(packed)
 end)
 local faithfulCompact = assert(protocol.EncodeCompactDisplayEnvelope(maximumCompactEnvelope, faithfulAddonCodec))
 Assert(not faithfulSawUnsafeByte, "maximum compact display avoids bytes escaped by the addon-channel codec")
-AssertEqual(#faithfulCompact, 242, "maximum compact display remains bounded through addon-channel encoding")
+AssertEqual(#faithfulCompact, 250, "maximum compact display remains bounded through addon-channel encoding")
 Assert(
     #faithfulCompact < protocol.COMPACT_DISPLAY_LIMITS.EncodedBytes,
     "maximum encoded compact display leaves AceComm escape room"
 )
 compactDecoded = assert(protocol.DecodeCompactDisplayEnvelope(faithfulCompact, faithfulAddonCodec))
 AssertEqual(compactDecoded.MessageId, maximumCompactEnvelope.MessageId, "faithful codec compact round trip")
+
+AssertEqual(compactDecoded.Payload.PublishedAt, 9007199254740990, "original Legacy publication time")
+do
+    local payload = { Displayed = false, LegacyAuthority = true, PublishedAt = 11 }
+    local invalid, reason = protocol.BuildEnvelope(compactSession, "DISPLAY", payload, {
+        ReplyTo = queryEnvelope.MessageId,
+        SentAt = 10,
+    })
+    AssertError(invalid, reason, "invalid-legacy-publication", "publication after reply")
+    invalid, reason = protocol.BuildEnvelope(compactSession, "DISPLAY", payload, { SentAt = 12 })
+    AssertError(invalid, reason, "invalid-legacy-publication", "publication time on unsolicited display")
+end
 
 local exactLimitCompact = assert(protocol.EncodeCompactDisplayEnvelope(
     maximumCompactEnvelope,
@@ -2374,6 +2388,9 @@ compactValue, compactError =
 AssertError(compactValue, compactError, "unsupported-compact-display-format", "compact display format mismatch")
 compactValue, compactError =
     protocol.DecodeCompactDisplayEnvelope(PackCompactForTest(ReplaceByte(compactRaw, 2, 32)), compactCodec)
+AssertError(compactValue, compactError, "invalid-compact-display-flags", "publication without Legacy reply")
+compactValue, compactError =
+    protocol.DecodeCompactDisplayEnvelope(PackCompactForTest(ReplaceByte(compactRaw, 2, 64)), compactCodec)
 AssertError(compactValue, compactError, "invalid-compact-display-flags", "compact display unknown flag")
 compactValue, compactError =
     protocol.DecodeCompactDisplayEnvelope(PackCompactForTest(ReplaceByte(clearDisplayRaw, 2, 4)), compactCodec)

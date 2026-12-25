@@ -1504,6 +1504,9 @@ function AngryEra:GROUP_ROSTER_UPDATE()
         self:ResetProtocolPeers()
     else
         self:PruneProtocolPeers()
+        if type(self.ResumePendingLeaderDiscovery) == "function" then
+            self:ResumePendingLeaderDiscovery()
+        end
         if reconcileLeadership then
             self:RunProtocolLeadershipRosterReconcile(self._leadershipRosterReconcileGeneration)
         end

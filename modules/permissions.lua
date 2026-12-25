@@ -717,8 +717,7 @@ function AngryEra:PermissionsUpdated()
     self:UpdateSelected()
 end
 
---- Applies a receive-mode change and recovers state only when sharing is
--- re-enabled after being ignored.
+--- Applies a receive-mode change and reports immediate or deferred discovery.
 -- @tparam string previousMode Receive mode before the configuration write.
 -- @treturn boolean requestedOrNotNeeded
 -- @treturn string|nil messageIdOrStatus
@@ -765,7 +764,13 @@ function AngryEra:ReceiveModeUpdated(previousMode)
 
     self:PermissionsUpdated()
     if AngryEra._protocolStarted and type(self.ProtocolReceiveModeChanged) == "function" then
-        pcall(self.ProtocolReceiveModeChanged, self, previousMode, receiveMode)
+        local called, requested, status = pcall(self.ProtocolReceiveModeChanged, self, previousMode, receiveMode)
+        if not called then
+            return false, "receive-mode-recovery-failed"
+        end
+        if status ~= nil or requested == false then
+            return requested, status
+        end
     end
     if
         AngryEra._protocolStarted

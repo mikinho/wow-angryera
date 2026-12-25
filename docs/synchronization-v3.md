@@ -257,6 +257,9 @@ work.
 decoder reconstructs the same validated envelope before authorization,
 correlation, replay, and ordering checks. Sender identity, session, sequence,
 millisecond `SentAt`, optional `ReplyTo`, and the exact page tuple are preserved.
+A Legacy recovery reply sets flag 32 and carries the original publication
+time in seven bytes after `ReplyTo`. The largest reply packs 218 raw bytes
+into 250 addon-channel bytes. Earlier development builds reject this flag.
 The encoded representation is capped at 254 bytes, including maximum supported
 session IDs, so AceComm always emits one physical frame even when it must escape
 a leading control byte. Its four installation-ID components are packed as
@@ -330,7 +333,12 @@ Whispers from the same discovery round remain eligible until superseded.
 An offline but identifiable leader starts the same Automatic retry schedule
 without sending whispers until online. A replacement gets a fresh schedule.
 Switching out of Automatic fallback into leader-only mode requests canonical
-state immediately. This is negative detection, so
+state immediately when the leader is online. If the leader is offline or
+disconnects during retries, the next roster update with an online leader
+resumes discovery. This wait sends no traffic and runs no timer. Leaving
+leader-only mode or resetting the group cancels the wait.
+
+Automatic detection is negative, so
 "unavailable" may mean missing, disabled, incompatible, offline, or still
 loading rather than proving that the addon is not installed. Any subsequently
 accepted, validated protocol traffic from the actual leader clears the fallback and
@@ -497,8 +505,12 @@ ordinary stale traffic remain rejected.
 
 Legacy publisher authority is also session-bound, but it is intentionally
 rotatable. Receivers compare candidate displays lexicographically by
-`(SentAt, normalized sender, installation ID, session ID, sequence)` and accept
-only a value greater than the current Legacy order. The winner retires the
+`(publication time, normalized sender, installation ID, session ID, sequence)` and accept
+only a value greater than the current Legacy order. Group messages use
+`SentAt` as publication time. A recovery whisper uses `PublishedAt` for ordering
+and a fresh `SentAt` for transport validation. For older development replies
+without that field, discovery uses the earlier of request and reply time.
+The winner retires the
 previous binding and binds its exact sender installation/session. This permits
 A-to-B-to-A rotation when A later sends a higher-order display while making
 simultaneous takeovers deterministic. The first exact matching active-page

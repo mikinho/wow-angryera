@@ -5089,6 +5089,7 @@ function AngryEra:RunLegacyAuthorityTests()
 
     sentMessages = {}
     assert(self:SendProtocolDisplay({ Displayed = false }, { LegacyAuthority = true }))
+    local _, publication = DecodeSent()
     authority = self:GetProtocolDisplayAuthority()
     assert(authority and authority.Sender == "Alpha-Realm", "local publisher should retake authority after send")
     sentMessages = {}
@@ -5114,6 +5115,8 @@ function AngryEra:RunLegacyAuthorityTests()
             and responseTransport.Target == "Beta-Realm"
             and responseEnvelope.Type == "DISPLAY"
             and responseEnvelope.Payload.LegacyAuthority == true
+            and responseEnvelope.Payload.PublishedAt == publication.SentAt
+            and responseEnvelope.SentAt > publication.SentAt
             and responseEnvelope.Payload.PageFollows == nil,
         "legacy recovery should bind before using the normal page-request path"
     )
@@ -5167,6 +5170,7 @@ function AngryEra:RunLegacyAuthorityTests()
 
     for responderIndex = 2, 64 do
         local boundedResponse = BuildRemoteEnvelope("legacy-cap-" .. responderIndex, "DISPLAY", {
+            PublishedAt = localLegacyEnvelope.SentAt + 900 + responderIndex,
             Displayed = false,
             LegacyAuthority = true,
         }, {
@@ -5195,6 +5199,56 @@ function AngryEra:RunLegacyAuthorityTests()
     accepted, result =
         self:ReceiveProtocolMessage(protocol.DISPLAY_PREFIX, overCapacityResponse, "WHISPER", "Beta-Realm")
     AssertError(accepted, result, "uncorrelated-reply", "legacy responder capacity")
+
+    -- One receiver sees the whisper before the raid clear, another sees
+    -- the reverse. The same publication must win regardless of transit time.
+    for _, first in ipairs({ "whisper", "raid", "new-session" }) do
+        for _, stamped in ipairs({ false, true }) do
+            assert(self:StartProtocolSession("race-" .. first .. tostring(stamped)))
+            assert(self:MarkProtocolLeaderAddonUnavailable(raidLeader))
+            localDisplayAuthority = false
+            sentMessages = {}
+            local ok, id = self:SendProtocolLegacyDisplayRequest()
+            assert(ok, id)
+            local _, request = DecodeSent()
+            local clear = BuildRemoteEnvelope("new-clear", "DISPLAY", {
+                Displayed = false,
+                LegacyAuthority = true,
+            }, { InstallationId = "ae3i:13:14:15:16", SentAt = request.SentAt + 1 })
+            local reply = BuildRemoteEnvelope("old-page", "DISPLAY", {
+                Displayed = true,
+                LegacyAuthority = true,
+                PublishedAt = stamped and request.SentAt - 400000 or nil,
+                SyncId = remoteReference.SyncId,
+                Revision = remoteReference.Revision,
+                RevisionId = remoteReference.RevisionId,
+                ContextRevisionId = remoteReference.ContextRevisionId,
+            }, { InstallationId = "ae3i:9:10:11:12", ReplyTo = id, SentAt = request.SentAt + 2 })
+            local publisher = first == "new-session" and "Beta-Realm" or "Gamma-Realm"
+            if first ~= "raid" then
+                assert(self:ReceiveProtocolMessage(protocol.DISPLAY_PREFIX, reply, "WHISPER", "Beta-Realm"))
+            end
+            if first == "whisper" and stamped then
+                local older = BuildRemoteEnvelope("older-clear", "DISPLAY", {
+                    LegacyAuthority = true,
+                    Displayed = false,
+                    PublishedAt = request.SentAt - 500000,
+                }, { InstallationId = "ae3i:13:14:15:16", ReplyTo = id, SentAt = request.SentAt + 3 })
+                local received, reason =
+                    self:ReceiveProtocolMessage(protocol.DISPLAY_PREFIX, older, "WHISPER", publisher)
+                AssertError(received, reason, "stale-legacy-display", "later reply for an older publication")
+                assert(self:GetProtocolDisplayAuthority().Sender == "Beta-Realm")
+            end
+            assert(self:ReceiveProtocolMessage(protocol.DISPLAY_PREFIX, clear, "RAID", publisher))
+            if first == "raid" then
+                local received, reason =
+                    self:ReceiveProtocolMessage(protocol.DISPLAY_PREFIX, reply, "WHISPER", "Beta-Realm")
+                AssertError(received, reason, "uncorrelated-reply", "superseded Legacy reply")
+            end
+            assert(self:GetProtocolDisplayAuthority().Sender == publisher)
+            assert(not LastActiveCallNamed("display").Payload.Displayed, "new group clear must stay visible")
+        end
+    end
 
     -- A recovery whisper describes the responder's last page. Its send time
     -- can be later than a new group selection that the responder hasn't seen.
@@ -5529,5 +5583,123 @@ function AngryEra:RunLegacyAuthorityTests()
 end
 
 AngryEra:RunLegacyAuthorityTests()
+
+-- Exercise the real settings callback, protocol, watchdog, and roster
+-- handler together. Only the host roster, timers and UI are substituted.
+function AngryEra:RunOfflinePolicyIntegration()
+    local online = false
+    local mode = "standard"
+    local timers = {}
+    helpers.IterateGroupMembers = function(callback)
+        if callback("Viewer-Realm", "Viewer-Realm", 2, 1, "MAGE", online) then
+            return
+        end
+        if not callback(currentPlayer, currentPlayer, 1, 1, "MAGE", true) then
+            callback("Gamma-Realm", "Gamma-Realm", 1, 1, "MAGE", true)
+        end
+    end
+    assert(loadfile("modules/utils/colors.lua"))("AngryEra", app)
+    assert(loadfile("modules/permissions.lua"))("AngryEra", app)
+    assert(loadfile("modules/network.lua"))("AngryEra", app)
+    assert(loadfile("modules/init.lua"))("AngryEra", app)
+    self.GetConfig = function(_, key)
+        assert(key == "receiveMode")
+        return mode
+    end
+    self.ScheduleTimer = function(_, method, delay, argument)
+        timers[#timers + 1] = { method, delay, argument }
+        return timers[#timers]
+    end
+    self.CancelTimer = function(_, timer)
+        timer.Cancelled = true
+    end
+    self.UpdateSelected = function() end
+    self.UpdateDisplayedIfNewGroup = function() end
+    self.RefreshDisplayedPriorityAssignments = function() end
+    self._protocolStarted = true
+    for _, scenario in ipairs({ "offline", "online", "disconnect", "ignore", "reset", "failed" }) do
+        online = false
+        mode = "standard"
+        assert(self:StartProtocolSession("policy-" .. scenario))
+        timers = {}
+        sentMessages = {}
+        assert(self:SendRequestDisplay())
+        for _, delay in ipairs({ 3, 5, 13 }) do
+            local timer = table.remove(timers, 1)
+            assert(timer and not timer.Cancelled and timer[2] == delay)
+            currentTime = currentTime + delay
+            self[timer[1]](self, timer[3])
+        end
+        assert(self:IsLegacyRaidModeActive() and #sentMessages == 1)
+        local _, discovery = DecodeSent()
+        assert(discovery.Type == "LEGACY_DISPLAY_REQUEST")
+        local assistant = BuildRemoteEnvelope("assistant-policy", "DISPLAY", {
+            Displayed = false,
+            LegacyAuthority = true,
+        }, { InstallationId = "ae3i:13:14:15:16" })
+        assert(self:ReceiveProtocolMessage(protocol.DISPLAY_PREFIX, assistant, "RAID", "Gamma-Realm"))
+        assert(self:GetProtocolDisplayAuthority().Sender == "Gamma-Realm")
+        sentMessages = {}
+        online = scenario == "online" or scenario == "disconnect"
+        mode = "leaderOnly"
+        if scenario == "failed" then
+            online = true
+            local send = self.SendCommMessage
+            self.SendCommMessage = function()
+                error("simulated transport failure")
+            end
+            local recovered, reason = self:ReceiveModeUpdated("standard")
+            self.SendCommMessage = send
+            AssertError(recovered, reason, "send-failed", "strict recovery transport failure")
+            assert(not self:GetProtocolDisplayAuthority() and not self:IsLegacyRaidModeActive())
+            assert(#timers == 0 and #sentMessages == 0)
+            break
+        end
+        local requested, status = self:ReceiveModeUpdated("standard")
+        assert(requested, status)
+        assert(not self:GetProtocolDisplayAuthority() and not self:IsLegacyRaidModeActive())
+        if scenario == "disconnect" then
+            local _, request = DecodeSent()
+            assert(status == request.MessageId)
+            sentMessages = {}
+            online = false
+            local timer = table.remove(timers, 1)
+            currentTime = currentTime + timer[2]
+            requested, status = self[timer[1]](self, timer[3])
+            assert(requested, status)
+        end
+        if not online then
+            assert(status == "waiting-for-leader" and #timers == 0 and #sentMessages == 0)
+            self:GROUP_ROSTER_UPDATE()
+            assert(#sentMessages == 0 and #timers == 0)
+        end
+        if scenario == "ignore" then
+            mode = "ignoreShared"
+            self:ReceiveModeUpdated("leaderOnly")
+        elseif scenario == "reset" then
+            self:ResetProtocolPeers()
+        end
+        online = true
+        self:GROUP_ROSTER_UPDATE()
+        self:GROUP_ROSTER_UPDATE()
+        if scenario == "ignore" or scenario == "reset" then
+            assert(#sentMessages == 0 and #timers == 0, "cancelled recovery must stay retired")
+        else
+            assert(#sentMessages == 1 and #timers == 1, "request once when the leader is available")
+            local transport, request = DecodeSent()
+            assert(transport.Target == "Viewer-Realm" and request.Type == "DISPLAY_REQUEST")
+            assert(scenario ~= "online" or status == request.MessageId)
+            local canonical = BuildRemoteEnvelope("leader-policy", "DISPLAY", { Displayed = false }, {
+                ReplyTo = request.MessageId,
+            })
+            assert(self:ReceiveProtocolMessage(protocol.DISPLAY_PREFIX, canonical, "WHISPER", "Viewer-Realm"))
+            assert(self:IsProtocolDisplayedSnapshotCanonical() and timers[1].Cancelled)
+            self:GROUP_ROSTER_UPDATE()
+            assert(#sentMessages == 1 and not self:IsLegacyRaidModeActive())
+        end
+    end
+end
+
+AngryEra:RunOfflinePolicyIntegration()
 
 print("Protocol runtime tests passed.")

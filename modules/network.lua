@@ -46,6 +46,7 @@ local publishedDisplayTuples = {}
 local displayRequestWatchdog
 local displayRequestWatchdogTimer
 local displayRequestWatchdogGeneration = 0
+local waitingForLeader = false
 local displayAuthorityRecoveryPageId
 local sharedPageChangeDraft
 local sharedPageChangeTimer
@@ -1101,12 +1102,13 @@ end
 -- @treturn boolean canceled
 function AngryEra:CancelDisplayRequestWatchdog()
     local timer = displayRequestWatchdogTimer
-    local pending = displayRequestWatchdog
+    local pending = displayRequestWatchdog ~= nil or waitingForLeader
+    waitingForLeader = false
     displayRequestWatchdogGeneration = displayRequestWatchdogGeneration + 1
     displayRequestWatchdog = nil
     displayRequestWatchdogTimer = nil
     CancelTimer(self, timer)
-    return timer ~= nil or pending ~= nil
+    return timer ~= nil or pending
 end
 
 --- Resolves startup/display discovery after any authenticated current-leader
@@ -1151,6 +1153,9 @@ function AngryEra:RetryDisplayRequest(generation)
     end
 
     local target = type(self.GetAngryEraAuthority) == "function" and self:GetAngryEraAuthority(true) or nil
+    if record.StrictRecovery and not target then
+        return self:SendRequestDisplay(false, true)
+    end
     local leader = target or OfflineDiscoveryLeader(self)
     if SamePlayer(leader, PlayerFullName()) then
         self:CancelDisplayRequestWatchdog()
@@ -1774,13 +1779,29 @@ function AngryEra:SendDisplayMessage(id, legacyTakeover)
     return sent, result, true
 end
 
+--- Resumes a strict-mode recovery once the raid leader is online.
+-- No timer or general discovery traffic is needed during the offline wait.
+function AngryEra:ResumePendingLeaderDiscovery()
+    if not waitingForLeader then
+        return
+    end
+    if not IsInRaid() or self:GetConfig("receiveMode") ~= "leaderOnly" or self:GetDelegatedRaidControl() then
+        waitingForLeader = false
+        return
+    end
+    if self:GetRaidLeader(true) then
+        self:SendRequestDisplay(false, true)
+    end
+end
+
 --- Requests the current display or schedules discovery for an offline raid leader.
 -- Normal discovery installs a bounded response watchdog. Callers that already
 -- own a recovery timer may suppress it to avoid duplicate retry loops.
 -- @tparam[opt=false] boolean suppressWatchdog
+-- @tparam[opt=false] boolean waitForLeader Resume strict policy recovery on reconnect.
 -- @treturn boolean sentOrScheduled
 -- @treturn string|nil messageIdOrStatus
-function AngryEra:SendRequestDisplay(suppressWatchdog)
+function AngryEra:SendRequestDisplay(suppressWatchdog, waitForLeader)
     if not IsGrouped() then
         if suppressWatchdog ~= true then
             self:CancelDisplayRequestWatchdog()
@@ -1791,6 +1812,16 @@ function AngryEra:SendRequestDisplay(suppressWatchdog)
     local target = type(self.GetAngryEraAuthority) == "function" and self:GetAngryEraAuthority(true) or nil
     if not target and type(self.GetDelegatedRaidControl) == "function" and self:GetDelegatedRaidControl() then
         target = self:GetRaidLeader(true)
+    end
+    local strictRecovery = (waitForLeader == true or waitingForLeader)
+        and suppressWatchdog ~= true
+        and IsInRaid()
+        and self:GetConfig("receiveMode") == "leaderOnly"
+        and not self:GetDelegatedRaidControl()
+    if strictRecovery and not target then
+        self:CancelDisplayRequestWatchdog()
+        waitingForLeader = true
+        return true, "waiting-for-leader"
     end
     local offline = not target and suppressWatchdog ~= true and OfflineDiscoveryLeader(self)
     target = target or offline
@@ -1840,6 +1871,7 @@ function AngryEra:SendRequestDisplay(suppressWatchdog)
 
     displayRequestWatchdog = {
         Attempts = 1,
+        StrictRecovery = strictRecovery,
         Generation = displayRequestWatchdogGeneration,
         MessageId = result,
         Target = target,
