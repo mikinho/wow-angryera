@@ -15,7 +15,7 @@ libraries and update the pinned links. Preserve the load order in
 `embeds.xml`. Normalize line endings, the UTF-8 BOM and trailing whitespace.
 Run the strict checks and verify both TOCs against the packaged archive.
 
-## Local adaptations for beta4
+## Local adaptations in v3.4.0
 
 - AngryEraSlider derives from [AceGUI Slider 24](https://github.com/WoWUIDev/Ace3/blob/d295b12f8b889a30e86e0e901c5494df4b149c49/AceGUI-3.0/widgets/AceGUIWidget-Slider.lua).
   It has a separate widget name. Retain the focus, user input and release

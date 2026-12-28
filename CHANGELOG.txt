@@ -1,26 +1,12 @@
-## v3.4.0-beta4
+## v3.4.0
 
-* Fixed an early refresh that could erase a typed scale, font size or line spacing value when opening settings.
-* LibDropDownMenu now registers its actual r65 version and respects an equal or newer loaded copy.
-* Removed three unused LibDeflate documentation and packaging files from the addon.
-
-## v3.4.0-beta3
-
-* Packaging: The addon now uses pinned GitHub libraries and includes the same media widgets, shared media and window handling as v3.3.0. LibCompress now uses r88. Test Legacy sharing with this beta on every participating client.
-
-* New Feature: Shared Page Control now defaults to Automatic. If the current raid leader does not answer the existing bounded display-recovery sequence after about 21 seconds, AngryEra temporarily enables Legacy Assistant Control so any current raid assistant can Send, Clear, navigate, and edit pages; it sends one current-group Legacy display request, and validated leader traffic ends the fallback immediately.
-* New Feature: Added an explicit **Any Raid Assistant (Legacy)** mode. Each accepted assistant display rotates the page publisher to that exact installation/session, while delayed traffic from the displaced publisher cannot roll the active page back.
-* Fix: A delayed Legacy recovery reply can no longer override a newer raid display or clear. Switching from Automatic fallback to leader-only mode now resumes discovery when an offline leader reconnects.
-* Safety: Legacy rank grants only display and page-update authority. It does not grant category/hierarchy publication, shared deletion or cleanup, delegated Raid Control, layouts, automatic markers, or protected `$TANKS`/`$ASSISTS` operations; the existing qualified-assistant manual-layout policy remains independent, automatic layout application stays off for Legacy assistant publishers, and parties and ordinary raid members remain denied.
-* Performance: Leader-addon detection reuses the finite direct display-recovery watchdog and fixed-size authority state. It adds no roster polling, `OnUpdate` work, periodic version broadcasts, or unbounded peer history.
-* Compatibility: Every client that must receive a Legacy assistant's page must run this release or newer. Older protocol-3 clients retain strict leader-only display authorization and reject assistant publications.
-* Performance: On-screen rendering now streams Mustache output into fixed byte and line budgets, limits layout expansion work, and submits only the visible 70-line window to the display frame. Oversized results end with a visible truncation notice instead of allocating or iterating over unbounded output.
-* Performance: Group-chat output now sanitizes malformed UI escapes and UTF-8 in linear time, bounds rendered preprocessing to 32 KiB, and retains the existing 100-message delivery cap without splitting generated hyperlinks.
-* Safety: Posting-ready Output exports now end with an explicit notice when template expansion reaches the shared rendering budget instead of silently presenting partial text.
-* Safety: Paced chat output now owns a cancelable generation, revalidates permission and channel before each delayed message, and stops across disable, group, roster, and leadership boundaries.
-* Fix: Overlapping display-recovery requests now use monotonic generations, so accepting a newer correlated response retires only older work while preserving its paired response and later requests.
-* Fix: The page-tree Delete shortcut now consumes only handled Delete presses, suspends keyboard capture during combat lockdown, and restores ordinary key propagation without polling.
-* Developer: The strict validation gate now runs the complete regression suite under both Lua and LuaJIT.
+* **Upgrade guidance.** Update all clients that receive pages from raid assistants to v3.4.0 or newer. Older protocol-3 clients reject Legacy assistant displays. Back up your SavedVariables or export important categories before upgrading.
+* **Shared Page Control.** Automatic mode now lets current raid assistants send, clear, navigate and edit the active page if the raid leader's addon has not responded after about 21 seconds. Valid leader traffic ends the fallback. Choose **Any Raid Assistant (Legacy)** to keep assistant sharing enabled, or use leader-only mode to disable fallback.
+* **Raid permissions.** Assistant sharing leaves category publishing, shared deletion, automatic layouts, raid markers and protected leader actions under their existing restrictions. Delegated Raid Control remains separate.
+* **Recovery.** Delayed replies can no longer replace a newer display or undo a clear. Followers resume leader discovery after reconnects and control changes.
+* **Rendering and chat.** Large templates and layouts have bounded output. Exports flag truncation, chat wrapping preserves links, and queued messages stop when permissions or group membership change.
+* **Editor and settings.** Delete passes through when the page tree does not handle it. Opening settings no longer erases typed scale, font size or line spacing values. Guild roster updates now read the request flag correctly.
+* **Packaging.** Classic Era 1.15.9 and Burning Crusade Anniversary 2.5.6 share one package. Pinned GitHub sources replace SVN dependencies. LibDropDownMenu respects newer copies loaded by other addons.
 
 ## v3.3.0
 

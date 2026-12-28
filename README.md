@@ -10,7 +10,7 @@ Supported game clients:
 > [!IMPORTANT]
 > **BREAKING CHANGE FROM PRE-v3.1:** Protocol 3 releases cannot share assignments or displayed pages with older AngryEra or AngryAssignments versions. AngryEra v3.2.2 features—including priority assignments, group layouts, variable families, imported raid-role variables, automatic raid-tank and raid-assistant assignments, and the Key=Value `$true`/`$false` boolean literals—require v3.2.2 or newer on every client that must interpret them. Pages using only features common to v3.1 remain compatible with v3.1.x clients. Existing local pages and settings are migrated automatically for the v3.1 data model, but Key=Value automation flags are not rewritten: replace legacy `=true` and `=false` flag values with `=$true` and `=$false`, respectively. Downgrading across the v3.1 data migration requires restoring a SavedVariables backup.
 
-Before upgrading, export important categories as **Encoded AA** or copy your AngryEra SavedVariables file. For a production raid that uses any v3.2 feature, update every participating client to AngryEra v3.2.2 or newer. Delegated Raid Control requires v3.3.0 or newer: a known participating AngryEra client that accepts shared changes but lacks delegated-control support blocks a grant rather than allowing two clients to act as authority. Legacy Assistant Control requires this release on every client that must receive an assistant's page; older protocol-3 clients keep their stricter leader-only display rules and will reject that publication.
+Before upgrading, export important categories as **Encoded AA** or copy your AngryEra SavedVariables file. For a production raid that uses any v3.2 feature, update every participating client to AngryEra v3.2.2 or newer. Delegated Raid Control requires v3.3.0 or newer: a known participating AngryEra client that accepts shared changes but lacks delegated-control support blocks a grant rather than allowing two clients to act as authority. Legacy Assistant Control requires v3.4.0 or newer on every client that must receive an assistant's page; older protocol-3 clients keep their stricter leader-only display rules and will reject that publication.
 
 ## What is new
 
@@ -778,7 +778,7 @@ Debug is off by default and resets to off after a UI reload. It never prints pag
 
 ### A raider does not receive the displayed page
 
-1. Confirm every client is running protocol 3 (AngryEra v3.1 or newer). If the page uses any v3.2 feature, confirm every client that must interpret it is running AngryEra v3.2.2 or newer. Delegated raids should use v3.3.0 or newer throughout. Legacy raids require this release on every receiver; older protocol-3 clients reject assistant displays.
+1. Confirm every client is running protocol 3 (AngryEra v3.1 or newer). If the page uses any v3.2 feature, confirm every client that must interpret it is running AngryEra v3.2.2 or newer. Delegated raids should use v3.3.0 or newer throughout. Legacy raids require v3.4.0 or newer on every receiver; older protocol-3 clients reject assistant displays.
 2. Run `/ae control` and confirm the sender is the reported Raid Controller, or confirm that Legacy is active and the sender currently has raid assist.
 3. On the affected client, confirm **Shared Page Control** is not set to **Ignore Shared Changes** or the strict **Leader / Raid Controller Only** mode when an assistant is publishing.
 4. Have the leader or a raid assistant run `/ae version` in the group.
