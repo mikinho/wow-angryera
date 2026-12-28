@@ -2,7 +2,7 @@
 
 This document defines the synchronization behavior targeted after AngryEra
 v3.0.1. It is an implementation contract, not a release-version decision.
-Release and beta version numbers will be chosen separately.
+AngryEra v3.4.0 adds Legacy Assistant Control without changing protocol 3.
 
 ## Product boundary
 
@@ -398,8 +398,8 @@ behavior continue to apply across each rotation.
 Legacy Assistant Control is a receiver authorization feature, not a new
 positional wire fallback. Older protocol-3 releases retain canonical
 leader-only authorization and reject assistant `DISPLAY`/`PAGE_UPSERT`
-messages, so every client that must receive Legacy pages must run a release
-that implements this mode.
+messages, so every client that must receive Legacy pages must run
+AngryEra v3.4.0 or newer.
 
 `DELTA` remains the future selected-category hierarchy path. Publishing a
 managed scope or changing raid leadership creates a new `AuthorityEpoch`.
