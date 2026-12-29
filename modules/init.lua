@@ -951,14 +951,24 @@ function AngryEra:HandleRaidControllerCommand(argument)
     return false
 end
 
+local function OpenSettings(addon)
+    addon._pendingSettingsOpen = nil
+    if Settings and Settings.OpenToCategory then
+        Settings.OpenToCategory(blizOptionsCategoryId)
+    else
+        InterfaceOptionsFrame_OpenToCategory(blizOptionsPanel)
+    end
+end
+
 --- Slash command entry point (`/ae`).
 -- @tparam string input Raw slash command arguments.
 function AngryEra:ChatCommand(input)
     if not input or input:trim() == "" then
-        if Settings and Settings.OpenToCategory then
-            Settings.OpenToCategory(blizOptionsCategoryId)
+        if InCombatLockdown() then
+            self._pendingSettingsOpen = true
+            self:Print("Settings will open when combat ends. Use /ae window to toggle the editor now.")
         else
-            InterfaceOptionsFrame_OpenToCategory(blizOptionsPanel)
+            OpenSettings(self)
         end
     else
         local command = input:trim():lower()
@@ -1182,6 +1192,7 @@ end
 -- Stops non-Ace callbacks and UI-owned frames explicitly; the embedded Ace
 -- libraries also perform their normal event/comm/timer teardown.
 function AngryEra:OnDisable()
+    self._pendingSettingsOpen = nil
     self:CancelProtocolLeadershipRosterReconcile()
     if type(self.CancelChatOutput) == "function" then
         self:CancelChatOutput()
@@ -1351,6 +1362,9 @@ function AngryEra:PLAYER_REGEN_ENABLED()
     end
     if type(self.FlushDisplayedRaidAssignments) == "function" then
         self:FlushDisplayedRaidAssignments()
+    end
+    if self._pendingSettingsOpen and not InCombatLockdown() then
+        OpenSettings(self)
     end
 end
 

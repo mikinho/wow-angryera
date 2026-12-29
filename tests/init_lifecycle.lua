@@ -1515,4 +1515,50 @@ do
     )
 end
 
+do
+    local oldLockdown, oldSettings, oldLegacy = InCombatLockdown, Settings, InterfaceOptionsFrame_OpenToCategory
+    local locked, opens = true, 0
+    _G.InCombatLockdown = function()
+        return locked
+    end
+    local function OpenPanel()
+        assert(not locked, "settings must never open during combat lockdown")
+        opens = opens + 1
+    end
+    _G.Settings = { OpenToCategory = OpenPanel }
+    calls = {}
+    AngryEra:ChatCommand(CommandInput(""))
+    assert(
+        #calls == 1 and calls[1].Name == "print" and calls[1].Value:find("when combat ends", 1, true),
+        "/ae should confirm the deferred settings request"
+    )
+    AngryEra:LegacyChatCommand(CommandInput(""))
+    local windowInput = CommandInput("window")
+    AngryEra:ChatCommand(windowInput)
+    assert(aceConfigCommandCalls[#aceConfigCommandCalls].Input == windowInput, "/ae window should dispatch immediately")
+    AngryEra:PLAYER_REGEN_ENABLED()
+    locked = false
+    AngryEra:PLAYER_REGEN_ENABLED()
+    AngryEra:PLAYER_REGEN_ENABLED()
+    assert(opens == 1, "repeated settings requests should open once when lockdown clears")
+    AngryEra:ChatCommand(nil)
+    assert(opens == 2, "settings should open immediately outside combat")
+
+    _G.Settings = nil
+    _G.InterfaceOptionsFrame_OpenToCategory = OpenPanel
+    locked = true
+    AngryEra:ChatCommand(nil)
+    locked = false
+    AngryEra:PLAYER_REGEN_ENABLED()
+    assert(opens == 3, "the legacy settings panel should also open after combat")
+    locked = true
+    AngryEra:ChatCommand(nil)
+    AngryEra:OnDisable()
+    locked = false
+    AngryEra:OnEnable()
+    AngryEra:PLAYER_REGEN_ENABLED()
+    assert(opens == 3, "disable should cancel the pending settings request")
+    _G.InCombatLockdown, _G.Settings, _G.InterfaceOptionsFrame_OpenToCategory = oldLockdown, oldSettings, oldLegacy
+end
+
 print("Initialization lifecycle tests passed.")
