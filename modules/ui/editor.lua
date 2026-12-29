@@ -4303,19 +4303,69 @@ local function IsKeyboardLockdownActive()
     return type(InCombatLockdown) == "function" and InCombatLockdown() == true
 end
 
-local function DisableTreeKeyboard(treeFrame, state)
+-- Hide a dedicated child so combat can suspend Delete even if the key is
+-- held down and propagation is off. The page tree itself stays visible.
+local function DisableTreeKeyboard(state)
     state.Installed = false
     state.DeleteConsumed = false
-    treeFrame:EnableKeyboard(false)
+    if state.Keyboard then
+        state.Keyboard:Hide()
+    end
+end
+
+local function CreateTreeKeyboard(treeFrame, state)
+    local keyboard = CreateFrame("Frame", nil, treeFrame)
+    keyboard:Hide()
+    keyboard:SetAllPoints(treeFrame)
+    keyboard:SetScript("OnKeyDown", function(frame, key)
+        if not state.Installed or IsKeyboardLockdownActive() then
+            return
+        end
+        if key ~= "DELETE" then
+            if state.DeleteConsumed then
+                frame:SetPropagateKeyboardInput(true)
+            end
+            return
+        end
+        if state.DeleteConsumed then
+            frame:SetPropagateKeyboardInput(false)
+            return
+        end
+        local selectedId = AngryEra:SelectedId()
+        if not selectedId or selectedId <= 0 then
+            return
+        end
+
+        state.DeleteConsumed = true
+        frame:SetPropagateKeyboardInput(false)
+        AngryEra_DeletePage(selectedId)
+    end)
+    keyboard:SetScript("OnKeyUp", function(frame, key)
+        if key ~= "DELETE" or not state.DeleteConsumed then
+            return
+        end
+        state.DeleteConsumed = false
+        if IsKeyboardLockdownActive() then
+            DisableTreeKeyboard(state)
+        else
+            frame:SetPropagateKeyboardInput(true)
+        end
+    end)
+
+    keyboard:EnableKeyboard(true)
+    return keyboard
 end
 
 local function InstallTreeKeyboard(treeFrame, state)
     if not state.Active or IsKeyboardLockdownActive() then
-        DisableTreeKeyboard(treeFrame, state)
+        DisableTreeKeyboard(state)
         return false
     end
-    treeFrame:SetPropagateKeyboardInput(true)
-    treeFrame:EnableKeyboard(true)
+    if not state.Keyboard then
+        state.Keyboard = CreateTreeKeyboard(treeFrame, state)
+    end
+    state.Keyboard:SetPropagateKeyboardInput(true)
+    state.Keyboard:Show()
     state.Installed = true
     state.DeleteConsumed = false
     return true
@@ -4334,7 +4384,7 @@ local function SuspendTreeKeyboardHandler(treeFrame)
         treeFrame:UnregisterEvent("PLAYER_REGEN_DISABLED")
         treeFrame:UnregisterEvent("PLAYER_REGEN_ENABLED")
     end
-    DisableTreeKeyboard(treeFrame, state)
+    DisableTreeKeyboard(state)
     return true
 end
 layoutEditor.SuspendTreeKeyboardHandler = SuspendTreeKeyboardHandler
@@ -4358,7 +4408,7 @@ layoutEditor.ResumeTreeKeyboardHandler = ResumeTreeKeyboardHandler
 
 --- Installs combat-safe Delete handling on the page tree.
 -- Delete is the only consumed key; its key-up restores normal propagation. If
--- the editor opens in combat, the restricted propagation call is deferred to
+-- the editor opens in combat, keyboard frame creation is deferred to
 -- PLAYER_REGEN_ENABLED without polling or an OnUpdate script.
 -- @tparam table treeFrame Raw AceGUI tree frame.
 -- @tparam[opt=true] boolean activate Resume keyboard capture immediately.
@@ -4384,46 +4434,11 @@ local function AttachTreeKeyboardHandler(treeFrame, activate)
             return
         end
         if event == "PLAYER_REGEN_DISABLED" then
-            DisableTreeKeyboard(frame, state)
+            DisableTreeKeyboard(state)
         elseif event == "PLAYER_REGEN_ENABLED" then
             InstallTreeKeyboard(frame, state)
         end
     end)
-    treeFrame:SetScript("OnKeyDown", function(frame, key)
-        if not state.Installed or IsKeyboardLockdownActive() then
-            return
-        end
-        if key ~= "DELETE" then
-            if state.DeleteConsumed then
-                frame:SetPropagateKeyboardInput(true)
-            end
-            return
-        end
-        if state.DeleteConsumed then
-            frame:SetPropagateKeyboardInput(false)
-            return
-        end
-        local selectedId = AngryEra:SelectedId()
-        if not selectedId or selectedId <= 0 then
-            return
-        end
-
-        state.DeleteConsumed = true
-        frame:SetPropagateKeyboardInput(false)
-        AngryEra_DeletePage(selectedId)
-    end)
-    treeFrame:SetScript("OnKeyUp", function(frame, key)
-        if key ~= "DELETE" or not state.DeleteConsumed then
-            return
-        end
-        state.DeleteConsumed = false
-        if IsKeyboardLockdownActive() then
-            DisableTreeKeyboard(frame, state)
-        else
-            frame:SetPropagateKeyboardInput(true)
-        end
-    end)
-
     if activate ~= false then
         ResumeTreeKeyboardHandler(treeFrame)
     end
@@ -4444,7 +4459,6 @@ function AngryEra:CreateWindow()
         window:SetWidth(780)
     end
     window:Hide()
-    AngryEra.window = window
     window:SetCallback("OnClose", function(widget)
         AngryEra:CloseIconPicker()
         widget:Hide()
@@ -4452,8 +4466,8 @@ function AngryEra:CreateWindow()
     if type(window.frame.HookScript) == "function" then
         window.frame:HookScript("OnHide", function()
             AngryEra:CloseIconPicker()
-            if AngryEra.window and AngryEra.window.tree and AngryEra.window.tree.treeframe then
-                SuspendTreeKeyboardHandler(AngryEra.window.tree.treeframe)
+            if window.tree and window.tree.treeframe then
+                SuspendTreeKeyboardHandler(window.tree.treeframe)
             end
         end)
     end
@@ -4473,7 +4487,6 @@ function AngryEra:CreateWindow()
     end
     window:OnHeightSet(window.frame:GetHeight())
 
-    AngryEra_Window = window.frame
     if window.frame.SetResizeBounds then -- WoW 10.0
         window.frame:SetResizeBounds(780, 300)
     else
@@ -4482,7 +4495,6 @@ function AngryEra:CreateWindow()
     window.frame:SetFrameStrata("HIGH")
     window.frame:SetFrameLevel(1)
     window.frame:SetClampedToScreen(true)
-    tinsert(UISpecialFrames, "AngryEra_Window")
 
     local header = AceGUI:Create("SimpleGroup")
     header:SetLayout("Flow")
@@ -4493,8 +4505,8 @@ function AngryEra:CreateWindow()
     searchBox:DisableButton(true)
     searchBox:SetWidth(175)
     searchBox:SetCallback("OnTextChanged", function(_, _, v)
-        if AngryEra.window.tree then
-            AngryEra.window.tree:SetSearchKeyword(v)
+        if window.tree then
+            window.tree:SetSearchKeyword(v)
         end
     end)
     header:AddChild(searchBox)
@@ -4526,8 +4538,8 @@ function AngryEra:CreateWindow()
     window.tree = tree
 
     tree.treeframe:HookScript("OnSizeChanged", function(frame, width)
-        if AngryEra.window and AngryEra.window.searchBox then
-            AngryEra.window.searchBox:SetWidth(width)
+        if window.searchBox then
+            window.searchBox:SetWidth(width)
         end
     end)
 
@@ -4617,6 +4629,10 @@ function AngryEra:CreateWindow()
     window:AddChild(button_menu)
     window.button_menu = button_menu
 
+    -- A failed widget constructor must leave the next toggle free to retry.
+    self.window = window
+    AngryEra_Window = window.frame
+    tinsert(UISpecialFrames, "AngryEra_Window")
     self:UpdateSelected(true)
     self:UpdateMedia()
 
