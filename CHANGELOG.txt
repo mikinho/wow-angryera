@@ -1,3 +1,8 @@
+## v3.4.1-beta
+
+* During combat, /ae now confirms in chat that settings will open when combat ends. Repeated requests open settings only once.
+* /ae window now waits until combat ends to set up the page tree’s Delete shortcut, so the editor can open immediately even on its first use.
+
 ## v3.4.0
 
 * **Upgrade guidance.** Update all clients that receive pages from raid assistants to v3.4.0 or newer. Older protocol-3 clients reject Legacy assistant displays. Back up your SavedVariables or export important categories before upgrading.

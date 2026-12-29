@@ -752,9 +752,9 @@ Adding `Group` to **Highlight** emphasizes your current group token, such as `G2
 
 | Command | Action |
 | --- | --- |
-| `/ae` | Open settings. |
+| `/ae` | Open settings. During combat, a chat message confirms that settings will open once combat ends. |
 | `/ae help` | List available commands. |
-| `/ae window` | Toggle the editor window. |
+| `/ae window` | Toggle the editor immediately, including during combat. The page tree’s Delete shortcut resumes after combat. |
 | `/ae toggle` | Toggle the assignment display. |
 | `/ae lock` | Show or hide the display mover. |
 | `/ae send <exact page name>` | Display a page by its exact name as the current Raid Controller, or as any raid assistant while Legacy is active. |
